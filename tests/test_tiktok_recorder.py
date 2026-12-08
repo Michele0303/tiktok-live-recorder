@@ -431,13 +431,16 @@ def test_server_close_during_a_live_is_shown_on_the_console(
 
 
 class SlowChunkAPI(FakeRecordingTikTokAPI):
-    """Each connection sends one chunk 6 seconds in, then the server closes it.
-    Each room check takes room_check_seconds."""
+    """Each connection sends one chunk chunk_seconds in, then the server
+    closes it. Each room check takes room_check_seconds."""
 
-    def __init__(self, live_urls, alive_results, clock, room_check_seconds):
+    def __init__(
+        self, live_urls, alive_results, clock, room_check_seconds, chunk_seconds=6
+    ):
         super().__init__(live_urls, alive_results)
         self.clock = clock
         self.room_check_seconds = room_check_seconds
+        self.chunk_seconds = chunk_seconds
 
     def is_room_alive(self, room_id):
         self.clock[0] += self.room_check_seconds
@@ -445,7 +448,7 @@ class SlowChunkAPI(FakeRecordingTikTokAPI):
 
     def download_flv_stream(self, live_url):
         self.flv_downloads.append(live_url)
-        self.clock[0] += 6
+        self.clock[0] += self.chunk_seconds
         yield b"F" * 4096
 
 
@@ -470,6 +473,138 @@ def test_duration_counts_from_the_first_connection(
     # The 10 s limit passes during the second connection.
     assert len(fake_api.flv_downloads) == 2
     assert len(converted) == 1
+
+
+def test_quick_server_closes_back_off(monkeypatch, tmp_path):
+    # Five connections, each closed by the server right after its first chunk.
+    # The room is checked once per connection and again after each of 3 waits.
+    fake_api = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True] * 8 + [False]
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    waits = []
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", waits.append)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 5
+    # The first quick close reconnects at once; the next ones wait longer, up to 10 s.
+    assert waits == [4, 8, 10]
+    assert len(converted) == 1
+
+
+def test_backoff_stops_at_the_duration_limit(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+    # Each connection sends one chunk after 1 s, then the server closes it.
+    fake_api = SlowChunkAPI(
+        ["https://cdn.example/live.flv"], [True] * 5 + [False], clock, 0, 1
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 3
+
+    recorder.start_recording("creator", "123")
+
+    # At 2 s the 4 s backoff is cut to the 1 s left, then the recording stops
+    # without another connection.
+    assert waits == [1]
+    assert len(fake_api.flv_downloads) == 2
+    assert len(converted) == 1
+
+
+class ScriptedAPI(FakeRecordingTikTokAPI):
+    """Each connection follows a script: seconds to wait before a chunk, or an
+    exception to raise."""
+
+    def __init__(self, live_urls, alive_results, clock, scripts):
+        super().__init__(live_urls, alive_results)
+        self.clock = clock
+        self.scripts = iter(scripts)
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        for step in next(self.scripts):
+            if isinstance(step, Exception):
+                raise step
+            self.clock[0] += step
+            yield b"F" * 4096
+
+
+def test_a_long_connection_resets_the_backoff_even_when_it_fails(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+    fake_api = ScriptedAPI(
+        ["https://cdn.example/live.flv"],
+        [True] * 6 + [False],
+        clock,
+        # Two quick closes, a 6 s connection that times out, two quick closes.
+        [[0], [0], [6, CurlTimeout("curl: (28) timed out")], [0], [0]],
+    )
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    # 4 s after the two quick closes, 2 s for the network retry, then no wait:
+    # the 6 s connection reset the count.
+    assert waits == [4, 2]
+    assert len(fake_api.flv_downloads) == 5
+
+
+def test_connections_that_last_reconnect_without_waiting(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", waits.append)
+    # Each connection lasts 6 s, longer than a quick close.
+    fake_api = SlowChunkAPI(
+        ["https://cdn.example/live.flv"], [True] * 4 + [False], clock, 0
+    )
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 4
+    assert waits == []
+
+
+class StallingAPI(FakeRecordingTikTokAPI):
+    """One connection: a chunk, 7 s of silence, a chunk, then the server closes."""
+
+    def __init__(self, live_urls, alive_results, clock):
+        super().__init__(live_urls, alive_results)
+        self.clock = clock
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        yield b"F" * 4096
+        self.clock[0] += 7
+        yield b"F" * 4096
+
+
+def test_stall_that_recovers_is_logged(monkeypatch, tmp_path, caplog):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    fake_api = StallingAPI(["https://cdn.example/live.flv"], [True, False], clock)
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert "No data for 7s, then the stream resumed." in caplog.text
+    assert Path(converted[0]).stat().st_size == 2 * 4096
 
 
 class LiveFollowersAPI:
