@@ -1,3 +1,4 @@
+import json
 import time
 from http.client import HTTPException
 from pathlib import Path
@@ -26,8 +27,12 @@ try:
 except ImportError:  # Termux uses plain requests
     pass
 
+# TikTok answers some blocked or rate-limited requests with an HTML or empty
+# body. curl_cffi then raises a plain JSONDecodeError, which is just as transient.
+_TRANSIENT_ERRORS = _NETWORK_ERRORS + (json.JSONDecodeError,)
+
 # Transient failures the automatic and followers loops wait out and retry.
-_RETRYABLE_ERRORS = _NETWORK_ERRORS + (TikRecUnavailableError,)
+_RETRYABLE_ERRORS = _TRANSIENT_ERRORS + (TikRecUnavailableError,)
 
 _BLOCKED_ERRORS = tuple(
     str(e)
@@ -345,7 +350,7 @@ class TikTokRecorder:
                             logger.error(Error.CONNECTION_CLOSED_AUTOMATIC)
                             time.sleep(TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE)
 
-                    except (RequestException, HTTPException) as ex:
+                    except _TRANSIENT_ERRORS as ex:
                         logger.warning(f"Network hiccup, retrying: {ex}")
                         time.sleep(2)
 

@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -300,6 +301,8 @@ def _run_loop(monkeypatch, mode, api):
         lambda: CurlConnectionError("curl: (7) refused"),
         lambda: CurlTimeout("curl: (28) timed out"),
         _tikrec_down,
+        # TikTok answered with an HTML/captcha page or an empty body.
+        lambda: json.JSONDecodeError("Expecting value", "<html>", 0),
     ],
 )
 def test_loops_retry_after_transient_errors(monkeypatch, mode, make_error):
@@ -315,3 +318,41 @@ def test_loops_retry_after_transient_errors(monkeypatch, mode, make_error):
 def test_loops_stop_on_unexpected_errors(monkeypatch, mode):
     with pytest.raises(ValueError, match="boom"):
         _run_loop(monkeypatch, mode, FlakyPollingAPI(ValueError("boom")))
+
+
+class FlakyAliveRecordingAPI(FakeRecordingTikTokAPI):
+    def is_room_alive(self, room_id):
+        result = next(self.alive_results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+        CurlTimeout("curl: (28) timed out"),
+    ],
+)
+def test_recording_continues_after_a_failed_room_check(monkeypatch, tmp_path, error):
+    recorder = TikTokRecorder(
+        RecorderConfig(mode=Mode.MANUAL, cookies={}, output=str(tmp_path))
+    )
+    fake_api = FlakyAliveRecordingAPI(
+        ["https://cdn.example/live.flv"],
+        [True, error, True, False],
+    )
+    recorder.tiktok = fake_api
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", lambda seconds: None)
+    converted = []
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: converted.append(file),
+    )
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 2
+    assert Path(converted[0]).stat().st_size == 2 * 4096
