@@ -346,6 +346,13 @@ class TikTokRecorder:
                 quick_closes = 0
                 while not stop_recording:
                     try:
+                        # Followers mode sets this on Ctrl+C and joins the
+                        # thread: check it here too, not only when a chunk
+                        # arrives, or a stream that sends nothing never stops.
+                        if self._stop_event.is_set():
+                            stop_recording = True
+                            break
+
                         # A wait before a reconnect can use up -duration.
                         if (
                             self.duration
