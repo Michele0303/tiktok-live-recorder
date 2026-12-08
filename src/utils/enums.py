@@ -119,15 +119,16 @@ class Info(Enum):
         return iter(self.value)
 
     NEW_FEATURES = [
-        "Kept automatic and followers modes running through network errors.",
-        "Stopped TikTok requests from hanging forever after a network drop.",
-        "Suggested a proxy on TikTok timeouts and connection errors too.",
-        "Suggested a proxy when TikTok blocks your IP or country.",
-        "Handled paused and HLS live streams.",
-        "Rejected ended TikTok rooms that still expose stale stream URLs.",
+        "Kept the recording when Ctrl+C lands during a retry or in followers mode.",
+        "Retried when TikTok answers with a page that is not JSON.",
+        "Uploaded recordings to Telegram again with -telegram.",
+        "Showed warnings and stream reconnects on the console.",
+        "Stopped -duration from recording too long after a reconnect.",
+        "Waited between reconnects when the server keeps closing the stream.",
+        "Skipped conversion when the recording file was moved or deleted.",
     ]
 
-    VERSION = "7.8.1"
+    VERSION = "7.8.2"
     BANNER = rf"""
 
   _____ _ _   _____    _     _    _           ___                   _         
