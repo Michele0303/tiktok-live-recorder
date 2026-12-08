@@ -338,8 +338,7 @@ class TikTokRecorder:
             logger.info("[PRESS CTRL + C ONCE TO STOP]")
             with open(output, "wb") as out_file:
                 stop_recording = False
-                # -duration counts from the first connection, not from the last reconnect.
-                start_time = time.time()
+                start_time = None
                 # How long the last connection lasted, when the server ended it.
                 closed_after = None
                 while not stop_recording:
@@ -356,6 +355,10 @@ class TikTokRecorder:
                             closed_after = None
 
                         connected_at = time.time()
+                        if start_time is None:
+                            # -duration counts from the first connection,
+                            # not from the last reconnect.
+                            start_time = connected_at
                         stream = self._download_stream(live_url, protocol)
                         stream_ended = False
                         try:

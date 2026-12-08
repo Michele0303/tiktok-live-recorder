@@ -431,11 +431,17 @@ def test_server_close_during_a_live_is_shown_on_the_console(
 
 
 class SlowChunkAPI(FakeRecordingTikTokAPI):
-    """Each connection sends one chunk 6 seconds in, then the server closes it."""
+    """Each connection sends one chunk 6 seconds in, then the server closes it.
+    Each room check takes room_check_seconds."""
 
-    def __init__(self, live_urls, alive_results, clock):
+    def __init__(self, live_urls, alive_results, clock, room_check_seconds):
         super().__init__(live_urls, alive_results)
         self.clock = clock
+        self.room_check_seconds = room_check_seconds
+
+    def is_room_alive(self, room_id):
+        self.clock[0] += self.room_check_seconds
+        return super().is_room_alive(room_id)
 
     def download_flv_stream(self, live_url):
         self.flv_downloads.append(live_url)
@@ -443,18 +449,25 @@ class SlowChunkAPI(FakeRecordingTikTokAPI):
         yield b"F" * 4096
 
 
-def test_duration_counts_from_the_first_connection(monkeypatch, tmp_path):
+# A slow room check must not eat into -duration before the first byte.
+@pytest.mark.parametrize("room_check_seconds", [0, 12])
+def test_duration_counts_from_the_first_connection(
+    monkeypatch, tmp_path, room_check_seconds
+):
     clock = [0]
     monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
     fake_api = SlowChunkAPI(
-        ["https://cdn.example/live.flv"], [True, True, True, False], clock
+        ["https://cdn.example/live.flv"],
+        [True, True, True, False],
+        clock,
+        room_check_seconds,
     )
     recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
     recorder.duration = 10
 
     recorder.start_recording("creator", "123")
 
-    # 6 s + 6 s passes the 10 s limit during the second connection.
+    # The 10 s limit passes during the second connection.
     assert len(fake_api.flv_downloads) == 2
     assert len(converted) == 1
 
