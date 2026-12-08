@@ -15,6 +15,7 @@ import core.tiktok_recorder as tiktok_recorder  # noqa: E402
 from core.tiktok_recorder import TikTokRecorder  # noqa: E402
 from utils.video_management import VideoManagement  # noqa: E402
 from utils.custom_exceptions import (  # noqa: E402
+    LiveNotFound,
     TikRecUnavailableError,
     TikTokRecorderError,
 )
@@ -391,6 +392,76 @@ def test_ctrl_c_during_a_retry_wait_still_converts(monkeypatch, tmp_path):
 
     assert len(converted) == 1
     assert Path(converted[0]).stat().st_size == 4096
+
+
+class ShortThenErrorAPI(FakeRecordingTikTokAPI):
+    """Every connection sends 100 bytes, then fails with the given error."""
+
+    def __init__(self, live_urls, alive_results, error):
+        super().__init__(live_urls, alive_results)
+        self.error = error
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        yield b"F" * 100
+        raise self.error
+
+
+TWO_URLS = ["https://cdn.example/a.flv", "https://cdn.example/b.flv"]
+
+
+# Ctrl+C in the stream, or in the retry wait after a timeout.
+@pytest.mark.parametrize(
+    "error", [KeyboardInterrupt(), CurlTimeout("curl: (28) timed out")]
+)
+def test_ctrl_c_before_any_video_stops_without_trying_another_url(
+    monkeypatch, tmp_path, error
+):
+    fake_api = ShortThenErrorAPI(TWO_URLS, [True, True], error)
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    def ctrl_c(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", ctrl_c)
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == TWO_URLS[:1]
+    assert converted == []
+    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+
+
+def test_duration_running_out_before_any_video_stops(monkeypatch, tmp_path):
+    # A timeout, then the retry wait uses up -duration.
+    fake_api = ShortThenErrorAPI(
+        TWO_URLS, [True, True], CurlTimeout("curl: (28) timed out")
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 1
+    clock = [0.0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+
+    def fake_sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == TWO_URLS[:1]
+    assert converted == []
+
+
+def test_unexpected_error_before_any_video_tries_the_next_url(monkeypatch, tmp_path):
+    fake_api = ShortThenErrorAPI(TWO_URLS, [True, True], ValueError("boom"))
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    with pytest.raises(LiveNotFound):
+        recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == TWO_URLS
+    assert converted == []
 
 
 class EndlessRecordingAPI(FakeRecordingTikTokAPI):
