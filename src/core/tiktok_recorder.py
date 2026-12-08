@@ -352,6 +352,7 @@ class TikTokRecorder:
                             and start_time is not None
                             and time.time() - start_time >= self.duration
                         ):
+                            stop_recording = True
                             break
 
                         if not self.tiktok.is_room_alive(room_id):

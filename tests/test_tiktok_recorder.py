@@ -432,6 +432,27 @@ def test_ctrl_c_before_any_video_stops_without_trying_another_url(
     assert not any(p.is_file() for p in tmp_path.rglob("*"))
 
 
+def test_duration_running_out_before_any_video_stops(monkeypatch, tmp_path):
+    # A timeout, then the retry wait uses up -duration.
+    fake_api = ShortThenErrorAPI(
+        TWO_URLS, [True, True], CurlTimeout("curl: (28) timed out")
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 1
+    clock = [0.0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+
+    def fake_sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == TWO_URLS[:1]
+    assert converted == []
+
+
 def test_unexpected_error_before_any_video_tries_the_next_url(monkeypatch, tmp_path):
     fake_api = ShortThenErrorAPI(TWO_URLS, [True, True], ValueError("boom"))
     recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
