@@ -341,6 +341,8 @@ class TikTokRecorder:
                 start_time = None
                 # How long the last connection lasted, when the server ended it.
                 closed_after = None
+                # Server closes in a row that came within 5 s of connecting.
+                quick_closes = 0
                 while not stop_recording:
                     try:
                         if not self.tiktok.is_room_alive(room_id):
@@ -348,13 +350,27 @@ class TikTokRecorder:
                             break
 
                         if closed_after is not None:
+                            # Reconnect at once after one quick close, then back
+                            # off (4, 8, 10 s) so a server that keeps closing
+                            # can't spin the loop and the TikTok API.
+                            delay = min(2**quick_closes, 10) if quick_closes > 1 else 0
                             logger.warning(
                                 f"The server closed the stream after {closed_after:.0f}s "
-                                "while the user is still live. Reconnecting..."
+                                "while the user is still live. "
+                                + (
+                                    f"Reconnecting in {delay}s..."
+                                    if delay
+                                    else "Reconnecting..."
+                                )
                             )
                             closed_after = None
+                            if delay:
+                                stop_recording = self._stopped_while_waiting(delay)
+                                if stop_recording:
+                                    break
 
                         connected_at = time.time()
+                        last_chunk_at = None
                         if start_time is None:
                             # -duration counts from the first connection,
                             # not from the last reconnect.
@@ -369,7 +385,22 @@ class TikTokRecorder:
                                     out_file.write(buffer)
                                     buffer.clear()
 
-                                elapsed_time = time.time() - start_time
+                                now = time.time()
+                                # Log FLV stalls that recover on their own: they show
+                                # whether a shorter read timeout would help (#491).
+                                # HLS arrives one segment at a time, so it's skipped.
+                                if (
+                                    protocol == "flv"
+                                    and last_chunk_at is not None
+                                    and now - last_chunk_at >= 5
+                                ):
+                                    logger.warning(
+                                        f"No data for {now - last_chunk_at:.0f}s, "
+                                        "then the stream resumed."
+                                    )
+                                last_chunk_at = now
+
+                                elapsed_time = now - start_time
                                 if self.duration and elapsed_time >= self.duration:
                                     stop_recording = True
                                     break
@@ -388,6 +419,7 @@ class TikTokRecorder:
                             if bytes_written < min_stream_bytes:
                                 break
                             closed_after = time.time() - connected_at
+                            quick_closes = quick_closes + 1 if closed_after < 5 else 0
 
                     except ConnectionError:
                         if self.mode == Mode.AUTOMATIC:

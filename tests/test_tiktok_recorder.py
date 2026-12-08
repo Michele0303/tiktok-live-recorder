@@ -472,6 +472,66 @@ def test_duration_counts_from_the_first_connection(
     assert len(converted) == 1
 
 
+def test_quick_server_closes_back_off(monkeypatch, tmp_path):
+    # Five connections, each closed by the server right after its first chunk.
+    fake_api = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True] * 5 + [False]
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    waits = []
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", waits.append)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 5
+    # The first quick close reconnects at once; the next ones wait longer, up to 10 s.
+    assert waits == [4, 8, 10]
+    assert len(converted) == 1
+
+
+def test_connections_that_last_reconnect_without_waiting(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", waits.append)
+    # Each connection lasts 6 s, longer than a quick close.
+    fake_api = SlowChunkAPI(
+        ["https://cdn.example/live.flv"], [True] * 4 + [False], clock, 0
+    )
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 4
+    assert waits == []
+
+
+class StallingAPI(FakeRecordingTikTokAPI):
+    """One connection: a chunk, 7 s of silence, a chunk, then the server closes."""
+
+    def __init__(self, live_urls, alive_results, clock):
+        super().__init__(live_urls, alive_results)
+        self.clock = clock
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        yield b"F" * 4096
+        self.clock[0] += 7
+        yield b"F" * 4096
+
+
+def test_stall_that_recovers_is_logged(monkeypatch, tmp_path, caplog):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    fake_api = StallingAPI(["https://cdn.example/live.flv"], [True, False], clock)
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert "No data for 7s, then the stream resumed." in caplog.text
+    assert Path(converted[0]).stat().st_size == 2 * 4096
+
+
 class LiveFollowersAPI:
     def get_followers_list(self, sec_uid):
         return ["alice", "bob"]
