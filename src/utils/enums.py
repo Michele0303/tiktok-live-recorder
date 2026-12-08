@@ -119,16 +119,12 @@ class Info(Enum):
         return iter(self.value)
 
     NEW_FEATURES = [
-        "Kept the recording when Ctrl+C lands during a retry or in followers mode.",
-        "Retried in automatic and followers mode, and while recording, when TikTok answers with a page that is not JSON.",
-        "Uploaded recordings to Telegram again with -telegram.",
-        "Showed warnings and stream reconnects on the console.",
-        "Stopped -duration from recording too long after a reconnect.",
-        "Waited between reconnects when the server keeps closing the stream.",
-        "Skipped conversion when the recording file was moved or deleted.",
+        "Stopped on Ctrl+C before any video arrived, instead of opening another stream URL.",
+        "Stopped when a retry wait used up -duration before any video arrived.",
+        "Stopped followers-mode recordings on Ctrl+C even while they wait to reconnect.",
     ]
 
-    VERSION = "7.8.2"
+    VERSION = "7.8.3"
     BANNER = rf"""
 
   _____ _ _   _____    _     _    _           ___                   _         
