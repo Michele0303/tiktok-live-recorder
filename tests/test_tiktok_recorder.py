@@ -1,4 +1,5 @@
 import json
+import logging
 import sys
 from types import SimpleNamespace
 from pathlib import Path
@@ -18,6 +19,7 @@ from utils.custom_exceptions import (  # noqa: E402
     TikTokRecorderError,
 )
 from utils.enums import Mode, TimeOut  # noqa: E402
+from utils.logger_manager import logger  # noqa: E402
 from utils.recorder_config import RecorderConfig  # noqa: E402
 
 
@@ -407,6 +409,54 @@ def test_stop_event_ends_the_recording_and_converts(monkeypatch, tmp_path):
 
     assert len(converted) == 1
     assert Path(converted[0]).stat().st_size == 4096
+
+
+def test_server_close_during_a_live_is_shown_on_the_console(
+    monkeypatch, tmp_path, caplog
+):
+    # Each download ends on its own, like a CDN closing the connection.
+    fake_api = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True, True, False]
+    )
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(fake_api.flv_downloads) == 2
+    # Only the close followed by a reconnect is reported, not the end of the live.
+    closes = [r for r in caplog.records if "server closed the stream" in r.getMessage()]
+    assert len(closes) == 1
+    console = [h for h in logger.handlers if type(h) is logging.StreamHandler]
+    assert any(h.level <= closes[0].levelno and h.filter(closes[0]) for h in console)
+
+
+class SlowChunkAPI(FakeRecordingTikTokAPI):
+    """Each connection sends one chunk 6 seconds in, then the server closes it."""
+
+    def __init__(self, live_urls, alive_results, clock):
+        super().__init__(live_urls, alive_results)
+        self.clock = clock
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        self.clock[0] += 6
+        yield b"F" * 4096
+
+
+def test_duration_counts_from_the_first_connection(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    fake_api = SlowChunkAPI(
+        ["https://cdn.example/live.flv"], [True, True, True, False], clock
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 10
+
+    recorder.start_recording("creator", "123")
+
+    # 6 s + 6 s passes the 10 s limit during the second connection.
+    assert len(fake_api.flv_downloads) == 2
+    assert len(converted) == 1
 
 
 class LiveFollowersAPI:

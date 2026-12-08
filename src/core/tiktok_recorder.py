@@ -338,15 +338,26 @@ class TikTokRecorder:
             logger.info("[PRESS CTRL + C ONCE TO STOP]")
             with open(output, "wb") as out_file:
                 stop_recording = False
-                stream_ended = False
+                # -duration counts from the first connection, not from the last reconnect.
+                start_time = time.time()
+                # How long the last connection lasted, when the server ended it.
+                closed_after = None
                 while not stop_recording:
                     try:
                         if not self.tiktok.is_room_alive(room_id):
                             logger.info("User is no longer live. Stopping recording.")
                             break
 
-                        start_time = time.time()
+                        if closed_after is not None:
+                            logger.warning(
+                                f"The server closed the stream after {closed_after:.0f}s "
+                                "while the user is still live. Reconnecting..."
+                            )
+                            closed_after = None
+
+                        connected_at = time.time()
                         stream = self._download_stream(live_url, protocol)
+                        stream_ended = False
                         try:
                             for chunk in stream:
                                 buffer.extend(chunk)
@@ -370,8 +381,10 @@ class TikTokRecorder:
                             if close_stream:
                                 close_stream()
 
-                        if stream_ended and bytes_written < min_stream_bytes:
-                            break
+                        if stream_ended:
+                            if bytes_written < min_stream_bytes:
+                                break
+                            closed_after = time.time() - connected_at
 
                     except ConnectionError:
                         if self.mode == Mode.AUTOMATIC:

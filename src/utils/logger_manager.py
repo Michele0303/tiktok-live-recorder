@@ -41,9 +41,9 @@ class LoggerManager:
             info_handler.addFilter(MaxLevelFilter(logging.INFO))
             self.logger.addHandler(info_handler)
 
-            # 2) Console ERROR handler (stderr)
+            # 2) Console WARNING and ERROR handler (stderr)
             error_handler = logging.StreamHandler()
-            error_handler.setLevel(logging.ERROR)
+            error_handler.setLevel(logging.WARNING)
             error_handler.setFormatter(
                 logging.Formatter("[!] %(asctime)s - %(message)s", fmt_datefmt)
             )
