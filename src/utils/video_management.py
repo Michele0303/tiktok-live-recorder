@@ -86,6 +86,7 @@ class VideoManagement:
     def convert_to_mp4(file, bitrate=None, ffmpeg_path=None):
         """
         Convert a temporary stream file to MP4.
+        Returns the MP4 path, or None when nothing was converted.
         """
         # The recorder writes at least 4 KB before converting, so a missing or
         # empty file means something outside the recorder changed it.
@@ -154,6 +155,7 @@ class VideoManagement:
 
         os.remove(file)
         logger.info(f"Finished converting {Path(output_file).resolve()}\n")
+        return output_file
 
     @staticmethod
     def convert_flv_to_mp4(file, bitrate=None, ffmpeg_path=None):

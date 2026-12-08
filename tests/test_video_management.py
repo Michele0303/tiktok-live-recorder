@@ -126,9 +126,10 @@ def test_convert_hls_temp_file_to_mp4(monkeypatch, tmp_path):
         lambda file: FakeConversionGraph(),
     )
 
-    VideoManagement.convert_to_mp4(str(source), ffmpeg_path="custom-ffmpeg")
+    result = VideoManagement.convert_to_mp4(str(source), ffmpeg_path="custom-ffmpeg")
 
     output = tmp_path / "TK_creator_2026.08.12_12-00-00.mp4"
+    assert result == str(output)
     assert calls["output"] == (str(output), {"c": "copy", "y": "-y"})
     assert calls["run"] == {
         "quiet": True,
@@ -162,7 +163,7 @@ def test_convert_skips_missing_recording_without_creating_it(
     source = tmp_path / "TK_creator_2026.08.12_12-00-00_flv.mp4"
     ffmpeg_calls = install_spy_ffmpeg(monkeypatch)
 
-    VideoManagement.convert_to_mp4(str(source))
+    assert VideoManagement.convert_to_mp4(str(source)) is None
 
     assert ffmpeg_calls == []
     assert not source.exists()
