@@ -7,6 +7,7 @@ from threading import Event, Thread
 from requests import RequestException
 
 from core.tiktok_api import TikTokAPI
+from upload.telegram import Telegram
 from utils.logger_manager import logger
 from utils.recorder_config import RecorderConfig
 from utils.video_management import VideoManagement
@@ -412,7 +413,12 @@ class TikTokRecorder:
             raise LiveNotFound(TikTokError.RETRIEVE_LIVE_URL)
 
         logger.info(f"Recording finished: {Path(output).resolve()}\n")
-        VideoManagement.convert_to_mp4(output, self.bitrate, self.ffmpeg_path)
+        mp4_file = VideoManagement.convert_to_mp4(
+            output, self.bitrate, self.ffmpeg_path
+        )
+
+        if self.use_telegram and mp4_file:
+            Telegram().upload(mp4_file)
 
     def check_country_blacklisted(self):
         is_blacklisted = self.tiktok.is_country_blacklisted()

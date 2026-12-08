@@ -1,5 +1,6 @@
 import json
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -441,3 +442,36 @@ def test_ctrl_c_in_followers_mode_lets_recordings_finish(monkeypatch):
     recorder.followers_mode()
 
     assert sorted(finished) == [("alice", True), ("bob", True)]
+
+
+@pytest.mark.parametrize(
+    "mp4_file, expected_uploads",
+    [
+        ("TK_creator.mp4", ["TK_creator.mp4"]),
+        (None, []),  # conversion failed: nothing to upload
+    ],
+)
+def test_telegram_uploads_the_converted_recording(
+    monkeypatch, tmp_path, mp4_file, expected_uploads
+):
+    recorder = TikTokRecorder(
+        RecorderConfig(
+            mode=Mode.MANUAL, cookies={}, output=str(tmp_path), use_telegram=True
+        )
+    )
+    recorder.tiktok = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True, False]
+    )
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: mp4_file,
+    )
+    uploads = []
+    monkeypatch.setattr(
+        tiktok_recorder, "Telegram", lambda: SimpleNamespace(upload=uploads.append)
+    )
+
+    recorder.start_recording("creator", "123")
+
+    assert uploads == expected_uploads
