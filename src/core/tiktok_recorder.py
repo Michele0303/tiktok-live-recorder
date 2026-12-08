@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from http.client import HTTPException
 from pathlib import Path
@@ -345,6 +346,14 @@ class TikTokRecorder:
                 quick_closes = 0
                 while not stop_recording:
                     try:
+                        # A wait before a reconnect can use up -duration.
+                        if (
+                            self.duration
+                            and start_time is not None
+                            and time.time() - start_time >= self.duration
+                        ):
+                            break
+
                         if not self.tiktok.is_room_alive(room_id):
                             logger.info("User is no longer live. Stopping recording.")
                             break
@@ -354,6 +363,9 @@ class TikTokRecorder:
                             # off (4, 8, 10 s) so a server that keeps closing
                             # can't spin the loop and the TikTok API.
                             delay = min(2**quick_closes, 10) if quick_closes > 1 else 0
+                            if delay and self.duration:
+                                remaining = self.duration - (time.time() - start_time)
+                                delay = math.ceil(min(delay, remaining))
                             logger.warning(
                                 f"The server closed the stream after {closed_after:.0f}s "
                                 "while the user is still live. "
@@ -366,8 +378,8 @@ class TikTokRecorder:
                             closed_after = None
                             if delay:
                                 stop_recording = self._stopped_while_waiting(delay)
-                                if stop_recording:
-                                    break
+                                # Recheck -duration and the room after the wait.
+                                continue
 
                         connected_at = time.time()
                         last_chunk_at = None

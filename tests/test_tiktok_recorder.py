@@ -431,13 +431,16 @@ def test_server_close_during_a_live_is_shown_on_the_console(
 
 
 class SlowChunkAPI(FakeRecordingTikTokAPI):
-    """Each connection sends one chunk 6 seconds in, then the server closes it.
-    Each room check takes room_check_seconds."""
+    """Each connection sends one chunk chunk_seconds in, then the server
+    closes it. Each room check takes room_check_seconds."""
 
-    def __init__(self, live_urls, alive_results, clock, room_check_seconds):
+    def __init__(
+        self, live_urls, alive_results, clock, room_check_seconds, chunk_seconds=6
+    ):
         super().__init__(live_urls, alive_results)
         self.clock = clock
         self.room_check_seconds = room_check_seconds
+        self.chunk_seconds = chunk_seconds
 
     def is_room_alive(self, room_id):
         self.clock[0] += self.room_check_seconds
@@ -445,7 +448,7 @@ class SlowChunkAPI(FakeRecordingTikTokAPI):
 
     def download_flv_stream(self, live_url):
         self.flv_downloads.append(live_url)
-        self.clock[0] += 6
+        self.clock[0] += self.chunk_seconds
         yield b"F" * 4096
 
 
@@ -474,8 +477,9 @@ def test_duration_counts_from_the_first_connection(
 
 def test_quick_server_closes_back_off(monkeypatch, tmp_path):
     # Five connections, each closed by the server right after its first chunk.
+    # The room is checked once per connection and again after each of 3 waits.
     fake_api = FakeRecordingTikTokAPI(
-        ["https://cdn.example/live.flv"], [True] * 5 + [False]
+        ["https://cdn.example/live.flv"], [True] * 8 + [False]
     )
     recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
     waits = []
@@ -486,6 +490,32 @@ def test_quick_server_closes_back_off(monkeypatch, tmp_path):
     assert len(fake_api.flv_downloads) == 5
     # The first quick close reconnects at once; the next ones wait longer, up to 10 s.
     assert waits == [4, 8, 10]
+    assert len(converted) == 1
+
+
+def test_backoff_stops_at_the_duration_limit(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+    # Each connection sends one chunk after 1 s, then the server closes it.
+    fake_api = SlowChunkAPI(
+        ["https://cdn.example/live.flv"], [True] * 5 + [False], clock, 0, 1
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder.duration = 3
+
+    recorder.start_recording("creator", "123")
+
+    # At 2 s the 4 s backoff is cut to the 1 s left, then the recording stops
+    # without another connection.
+    assert waits == [1]
+    assert len(fake_api.flv_downloads) == 2
     assert len(converted) == 1
 
 
