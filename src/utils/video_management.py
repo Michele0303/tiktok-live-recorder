@@ -67,12 +67,17 @@ class VideoManagement:
     def wait_for_file_release(file, timeout=10):
         """
         Wait until the file is released (not locked anymore) or timeout is reached.
+        Returns False immediately if the file does not exist.
         """
         start_time = time.time()
         while time.time() - start_time < timeout:
             try:
-                with open(file, "ab"):
+                # "r+b" opens an existing file for writing: a locked file raises
+                # PermissionError and a missing file raises FileNotFoundError.
+                with open(file, "r+b"):
                     return True
+            except FileNotFoundError:
+                return False
             except PermissionError:
                 time.sleep(0.5)
         return False
@@ -82,11 +87,40 @@ class VideoManagement:
         """
         Convert a temporary stream file to MP4.
         """
+        # The recorder writes at least 4 KB before converting, so a missing or
+        # empty file means something outside the recorder changed it.
+        try:
+            size = os.path.getsize(file)
+        except FileNotFoundError:
+            logger.error(
+                f"Recording file {file} is missing. It was moved or deleted "
+                "during recording, so there is nothing to convert."
+            )
+            return
+        except OSError as e:
+            logger.error(f"Cannot read recording file {file}: {e}")
+            return
+
+        if size == 0:
+            try:
+                os.remove(file)
+            except OSError as e:
+                logger.error(
+                    f"Recording file {file} is empty and could not be removed: {e}"
+                )
+                return
+            logger.error(
+                f"Recording file {file} is empty, so there is nothing to convert. "
+                "Removed it."
+            )
+            return
+
         logger.info("Converting {} to MP4 format...".format(file))
 
         if not VideoManagement.wait_for_file_release(file):
             logger.error(
-                f"File {file} is still locked after waiting. Skipping conversion."
+                f"File {file} is still locked or no longer exists after waiting. "
+                "Skipping conversion."
             )
             return
 
