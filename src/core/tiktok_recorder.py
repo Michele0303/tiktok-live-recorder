@@ -457,7 +457,9 @@ class TikTokRecorder:
                             f"Unexpected error during recording: {ex}",
                             exc_info=True,
                         )
-                        stop_recording = True
+                        # stop_recording marks a deliberate stop (Ctrl+C,
+                        # -duration); a failure may still try another URL.
+                        break
 
                     finally:
                         if buffer:
@@ -468,11 +470,19 @@ class TikTokRecorder:
             if bytes_written >= min_stream_bytes or self._stop_event.is_set():
                 break
 
+            Path(output).unlink(missing_ok=True)
+            # Ctrl+C or -duration before 4 KB arrived: no video to keep, and
+            # another URL would ignore the stop.
+            if stop_recording:
+                logger.info(
+                    "Recording stopped before any video arrived. Nothing saved."
+                )
+                return
+
             logger.warning(
                 f"Stream {index}/{len(live_urls)} returned only {bytes_written} bytes. "
                 "Trying another CDN/quality..."
             )
-            Path(output).unlink(missing_ok=True)
         else:
             raise LiveNotFound(TikTokError.RETRIEVE_LIVE_URL)
 
