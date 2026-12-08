@@ -474,12 +474,38 @@ class EndlessRecordingAPI(FakeRecordingTikTokAPI):
 def test_stop_event_ends_the_recording_and_converts(monkeypatch, tmp_path):
     fake_api = EndlessRecordingAPI(["https://cdn.example/live.flv"], [True])
     recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
-    recorder._stop_event.set()
+    endless = fake_api.download_flv_stream
+
+    def stopped_while_streaming(live_url):
+        recorder._stop_event.set()
+        yield from endless(live_url)
+
+    fake_api.download_flv_stream = stopped_while_streaming
 
     recorder.start_recording("creator", "123")
 
     assert len(converted) == 1
     assert Path(converted[0]).stat().st_size == 4096
+
+
+class TimingOutAPI(FakeRecordingTikTokAPI):
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        raise CurlTimeout("curl: (28) timed out")
+
+
+def test_stop_event_ends_a_recording_stuck_in_retries(monkeypatch, tmp_path):
+    # Ctrl+C in followers mode sets the stop event during a retry wait. A
+    # recording that never gets a chunk must still stop, or the join hangs.
+    fake_api = TimingOutAPI(["https://cdn.example/live.flv"], [True] * 5)
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    monkeypatch.setattr(
+        tiktok_recorder.time, "sleep", lambda seconds: recorder._stop_event.set()
+    )
+
+    recorder.start_recording("creator", "123")
+
+    assert fake_api.flv_downloads == ["https://cdn.example/live.flv"]
 
 
 def test_server_close_during_a_live_is_shown_on_the_console(
