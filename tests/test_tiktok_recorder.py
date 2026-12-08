@@ -356,3 +356,88 @@ def test_recording_continues_after_a_failed_room_check(monkeypatch, tmp_path, er
 
     assert len(fake_api.flv_downloads) == 2
     assert Path(converted[0]).stat().st_size == 2 * 4096
+
+
+def _manual_recorder(monkeypatch, tmp_path, fake_api):
+    recorder = TikTokRecorder(
+        RecorderConfig(mode=Mode.MANUAL, cookies={}, output=str(tmp_path))
+    )
+    recorder.tiktok = fake_api
+    converted = []
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: converted.append(file),
+    )
+    return recorder, converted
+
+
+def test_ctrl_c_during_a_retry_wait_still_converts(monkeypatch, tmp_path):
+    fake_api = FlakyAliveRecordingAPI(
+        ["https://cdn.example/live.flv"],
+        [True, CurlTimeout("curl: (28) timed out")],
+    )
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    def ctrl_c(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", ctrl_c)
+
+    recorder.start_recording("creator", "123")
+
+    assert len(converted) == 1
+    assert Path(converted[0]).stat().st_size == 4096
+
+
+class EndlessRecordingAPI(FakeRecordingTikTokAPI):
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        while True:
+            yield b"F" * 4096
+
+
+def test_stop_event_ends_the_recording_and_converts(monkeypatch, tmp_path):
+    fake_api = EndlessRecordingAPI(["https://cdn.example/live.flv"], [True])
+    recorder, converted = _manual_recorder(monkeypatch, tmp_path, fake_api)
+    recorder._stop_event.set()
+
+    recorder.start_recording("creator", "123")
+
+    assert len(converted) == 1
+    assert Path(converted[0]).stat().st_size == 4096
+
+
+class LiveFollowersAPI:
+    def get_followers_list(self, sec_uid):
+        return ["alice", "bob"]
+
+    def get_room_id_from_user(self, user):
+        return f"room-{user}"
+
+    def is_room_alive(self, room_id):
+        return True
+
+
+def test_ctrl_c_in_followers_mode_lets_recordings_finish(monkeypatch):
+    recorder = TikTokRecorder(RecorderConfig(mode=Mode.FOLLOWERS, cookies={}))
+    recorder.tiktok = LiveFollowersAPI()
+    recorder.sec_uid = "sec_uid"
+    finished = []
+
+    def fake_start_recording(user, room_id):
+        finished.append((user, recorder._stop_event.wait(timeout=5)))
+
+    recorder.start_recording = fake_start_recording
+
+    def fake_sleep(seconds):
+        # 2.5 s pauses between followers pass; the wait for the next check
+        # is where the user presses Ctrl+C.
+        if seconds == recorder.automatic_interval * TimeOut.ONE_MINUTE:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+
+    recorder.followers_mode()
+
+    assert sorted(finished) == [("alice", True), ("bob", True)]

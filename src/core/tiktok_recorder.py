@@ -2,7 +2,7 @@ import json
 import time
 from http.client import HTTPException
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 from requests import RequestException
 
@@ -97,6 +97,8 @@ class TikTokRecorder:
         self.use_telegram = config.use_telegram
         self._proxy = config.proxy
         self._cookies = config.cookies
+        # Set on Ctrl+C in followers mode to stop the recording threads.
+        self._stop_event = Event()
 
     def _setup(self):
         """Resolve user/room data and validate prerequisites via network calls."""
@@ -189,7 +191,18 @@ class TikTokRecorder:
 
     def followers_mode(self):
         active_recordings = {}  # follower -> Thread
+        try:
+            self._watch_followers(active_recordings)
+        except KeyboardInterrupt:
+            # Recording threads never see Ctrl+C, and as daemons they would die
+            # with the process and leave raw files: stop them and let them convert.
+            running = [t for t in active_recordings.values() if t.is_alive()]
+            logger.info(f"Stopping {len(running)} recording(s)...")
+            self._stop_event.set()
+            for thread in running:
+                thread.join()
 
+    def _watch_followers(self, active_recordings):
         while True:
             try:
                 followers = self.tiktok.get_followers_list(self.sec_uid)
@@ -275,6 +288,16 @@ class TikTokRecorder:
             )
         return self.tiktok.download_flv_stream(live_url)
 
+    @staticmethod
+    def _stopped_while_waiting(seconds) -> bool:
+        """Wait before a retry. Ctrl+C here must still convert the recording."""
+        try:
+            time.sleep(seconds)
+        except KeyboardInterrupt:
+            logger.info("Recording stopped by user.")
+            return True
+        return False
+
     def start_recording(self, user, room_id):
         """
         Start recording live
@@ -335,6 +358,10 @@ class TikTokRecorder:
                                 if self.duration and elapsed_time >= self.duration:
                                     stop_recording = True
                                     break
+
+                                if self._stop_event.is_set():
+                                    stop_recording = True
+                                    break
                             else:
                                 stream_ended = True
                         finally:
@@ -348,11 +375,13 @@ class TikTokRecorder:
                     except ConnectionError:
                         if self.mode == Mode.AUTOMATIC:
                             logger.error(Error.CONNECTION_CLOSED_AUTOMATIC)
-                            time.sleep(TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE)
+                            stop_recording = self._stopped_while_waiting(
+                                TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE
+                            )
 
                     except _TRANSIENT_ERRORS as ex:
                         logger.warning(f"Network hiccup, retrying: {ex}")
-                        time.sleep(2)
+                        stop_recording = self._stopped_while_waiting(2)
 
                     except KeyboardInterrupt:
                         logger.info("Recording stopped by user.")
@@ -371,7 +400,7 @@ class TikTokRecorder:
                             buffer.clear()
                         out_file.flush()
 
-            if bytes_written >= min_stream_bytes:
+            if bytes_written >= min_stream_bytes or self._stop_event.is_set():
                 break
 
             logger.warning(
