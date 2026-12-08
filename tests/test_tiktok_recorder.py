@@ -519,6 +519,51 @@ def test_backoff_stops_at_the_duration_limit(monkeypatch, tmp_path):
     assert len(converted) == 1
 
 
+class ScriptedAPI(FakeRecordingTikTokAPI):
+    """Each connection follows a script: seconds to wait before a chunk, or an
+    exception to raise."""
+
+    def __init__(self, live_urls, alive_results, clock, scripts):
+        super().__init__(live_urls, alive_results)
+        self.clock = clock
+        self.scripts = iter(scripts)
+
+    def download_flv_stream(self, live_url):
+        self.flv_downloads.append(live_url)
+        for step in next(self.scripts):
+            if isinstance(step, Exception):
+                raise step
+            self.clock[0] += step
+            yield b"F" * 4096
+
+
+def test_a_long_connection_resets_the_backoff_even_when_it_fails(monkeypatch, tmp_path):
+    clock = [0]
+    monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])
+    waits = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(tiktok_recorder.time, "sleep", fake_sleep)
+    fake_api = ScriptedAPI(
+        ["https://cdn.example/live.flv"],
+        [True] * 6 + [False],
+        clock,
+        # Two quick closes, a 6 s connection that times out, two quick closes.
+        [[0], [0], [6, CurlTimeout("curl: (28) timed out")], [0], [0]],
+    )
+    recorder, _ = _manual_recorder(monkeypatch, tmp_path, fake_api)
+
+    recorder.start_recording("creator", "123")
+
+    # 4 s after the two quick closes, 2 s for the network retry, then no wait:
+    # the 6 s connection reset the count.
+    assert waits == [4, 2]
+    assert len(fake_api.flv_downloads) == 5
+
+
 def test_connections_that_last_reconnect_without_waiting(monkeypatch, tmp_path):
     clock = [0]
     monkeypatch.setattr(tiktok_recorder.time, "time", lambda: clock[0])

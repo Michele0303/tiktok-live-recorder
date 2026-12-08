@@ -411,6 +411,10 @@ class TikTokRecorder:
                                         "then the stream resumed."
                                     )
                                 last_chunk_at = now
+                                # A connection that lasts resets the backoff,
+                                # however it ends.
+                                if now - connected_at >= 5:
+                                    quick_closes = 0
 
                                 elapsed_time = now - start_time
                                 if self.duration and elapsed_time >= self.duration:
