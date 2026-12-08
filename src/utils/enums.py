@@ -120,7 +120,7 @@ class Info(Enum):
 
     NEW_FEATURES = [
         "Kept the recording when Ctrl+C lands during a retry or in followers mode.",
-        "Retried when TikTok answers with a page that is not JSON.",
+        "Retried in automatic and followers mode, and while recording, when TikTok answers with a page that is not JSON.",
         "Uploaded recordings to Telegram again with -telegram.",
         "Showed warnings and stream reconnects on the console.",
         "Stopped -duration from recording too long after a reconnect.",
