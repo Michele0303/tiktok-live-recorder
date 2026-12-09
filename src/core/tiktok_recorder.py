@@ -8,7 +8,6 @@ from threading import Event, Thread
 from requests import RequestException
 
 from core.tiktok_api import TikTokAPI
-from upload.telegram import Telegram
 from utils.logger_manager import logger
 from utils.recorder_config import RecorderConfig
 from utils.video_management import VideoManagement
@@ -500,6 +499,9 @@ class TikTokRecorder:
         )
 
         if self.use_telegram and mp4_file:
+            # Imported here: telethon is only needed for -telegram (#502).
+            from upload.telegram import Telegram
+
             Telegram().upload(mp4_file)
 
     def check_country_blacklisted(self):
