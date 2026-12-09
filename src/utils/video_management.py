@@ -1,11 +1,42 @@
 import os
+import re
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
+from threading import Thread
 
 import ffmpeg
 
+from utils.flv_stitcher import plan_flv_stitch, write_flv_stitch
 from utils.logger_manager import logger
+
+# FFmpeg messages printed when an FLV recording has broken timestamps or tags. The
+# MP4 then stutters or jumps. A conversion that silently loses content is caught by
+# the duration check.
+_DAMAGE_WARNINGS = re.compile(
+    r"Non-monoton(?:ic|ous) DTS|Packet mismatch|Concatenated FLV"
+)
+_OUTPUT_TIME = re.compile(rb"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+# How much shorter than the recorded media an output may be before it is suspect.
+_MAX_MISSING_SECONDS = 5
+
+
+class _PipeClosed(Exception):
+    """FFmpeg stopped reading its input."""
+
+
+class _PipeWriter:
+    """FFmpeg's stdin. A failed write means FFmpeg stopped reading."""
+
+    def __init__(self, pipe):
+        self._pipe = pipe
+
+    def write(self, data):
+        try:
+            self._pipe.write(data)
+        except OSError as e:
+            raise _PipeClosed from e
 
 
 class VideoManagement:
@@ -87,6 +118,11 @@ class VideoManagement:
         """
         Convert a temporary stream file to MP4.
         Returns the MP4 path, or None when nothing was converted.
+
+        An FLV recording made over several connections is stitched on its way
+        to FFmpeg. The FLV file is deleted only when the stitch cannot have lost
+        media, FFmpeg reports no damage and the MP4 is as long as the recorded
+        media; otherwise it is kept for repair.
         """
         # The recorder writes at least 4 KB before converting, so a missing or
         # empty file means something outside the recorder changed it.
@@ -125,17 +161,20 @@ class VideoManagement:
             )
             return
 
+        if file.endswith("_flv.mp4"):
+            output_file = file.removesuffix("_flv.mp4") + ".mp4"
+        elif file.endswith("_hls.ts"):
+            output_file = file.removesuffix("_hls.ts") + ".mp4"
+        else:
+            output_file = str(Path(file).with_suffix(".mp4"))
+
+        stitch, problem = VideoManagement._plan_stitch(file)
+
         try:
             output_args = {
                 "c": "copy",
                 "y": "-y",
             }
-            if file.endswith("_flv.mp4"):
-                output_file = file.removesuffix("_flv.mp4") + ".mp4"
-            elif file.endswith("_hls.ts"):
-                output_file = file.removesuffix("_hls.ts") + ".mp4"
-            else:
-                output_file = str(Path(file).with_suffix(".mp4"))
 
             if bitrate:
                 output_args["b:v"] = bitrate
@@ -143,9 +182,17 @@ class VideoManagement:
                 output_args["c:v"] = "libx264"
                 output_args["c:a"] = "copy"
 
-            ffmpeg.input(file).output(output_file, **output_args).run(
-                quiet=True, cmd=ffmpeg_path or "ffmpeg"
-            )
+            cmd = ffmpeg_path or "ffmpeg"
+            if stitch and stitch.parts > 1:
+                stderr = VideoManagement._convert_stitched(
+                    file, stitch, output_file, output_args, cmd
+                )
+            else:
+                _, stderr = (
+                    ffmpeg.input(file)
+                    .output(output_file, **output_args)
+                    .run(quiet=True, cmd=cmd)
+                )
 
         except ffmpeg.Error as e:
             logger.error(
@@ -153,9 +200,128 @@ class VideoManagement:
             )
             return
 
+        if stitch and not problem:
+            problem = VideoManagement._find_conversion_problem(
+                stderr, stitch.report.duration
+            )
+        if problem:
+            logger.error(
+                f"Converted {Path(output_file).resolve()}, but {problem}. "
+                f"Kept the recording {Path(file).resolve()} for repair.\n"
+            )
+            return output_file
+
         os.remove(file)
         logger.info(f"Finished converting {Path(output_file).resolve()}\n")
         return output_file
+
+    @staticmethod
+    def _plan_stitch(file):
+        """Plans how to join the connections of an FLV recording."""
+        # Returns the plan (None when the file is not FLV or cannot be read) and
+        # why the recording must be kept, if it must.
+        try:
+            stitch = plan_flv_stitch(file)
+        except OSError as e:
+            logger.error(
+                f"Cannot read the stream connections of {file}: {e}. "
+                "Converting it as recorded."
+            )
+            return None, f"its stream connections could not be read ({e})"
+        if stitch is None:
+            return None, None
+        report = stitch.report
+        if report.connections > 1:
+            details = []
+            if report.resent_ms:
+                details.append(f"{report.resent_ms / 1000:.1f}s sent twice removed")
+            if report.missing_ms:
+                details.append(
+                    f"{report.missing_ms / 1000:.1f}s not recorded between connections"
+                )
+            if report.restarts:
+                details.append(f"{report.restarts} timestamp restart(s) joined")
+            summary = f" ({', '.join(details)})" if details else ""
+            logger.info(f"Joining {report.connections} stream connections{summary}.")
+        return stitch, "; ".join(report.problems)
+
+    @staticmethod
+    def _convert_stitched(file, stitch, output_file, output_args, cmd):
+        """Pipes the stitched recording into FFmpeg. Returns FFmpeg's stderr."""
+        process = (
+            ffmpeg.input("pipe:", format="flv")
+            .output(output_file, **output_args)
+            .run_async(cmd=cmd, pipe_stdin=True, pipe_stderr=True)
+        )
+        # FFmpeg blocks once its stderr pipe is full, so it is drained meanwhile.
+        stderr = []
+        reader = Thread(target=lambda: stderr.append(process.stderr.read()))
+        reader.start()
+        stopped_reading = False
+        try:
+            write_flv_stitch(file, stitch, _PipeWriter(process.stdin))
+        except _PipeClosed:
+            stopped_reading = True
+        except OSError as e:
+            process.kill()
+            VideoManagement._close_pipe(process)
+            reader.join()
+            raise ffmpeg.Error(cmd, b"", f"Cannot read {file}: {e}".encode())
+        except BaseException:
+            process.kill()
+            VideoManagement._close_pipe(process)
+            raise
+        VideoManagement._close_pipe(process)
+        process.wait()
+        reader.join()
+        if process.returncode:
+            raise ffmpeg.Error(cmd, b"", stderr[0])
+        if stopped_reading:
+            raise ffmpeg.Error(
+                cmd, b"", stderr[0] + b"\nFFmpeg stopped reading before the end."
+            )
+        return stderr[0]
+
+    @staticmethod
+    def _close_pipe(process):
+        # Once FFmpeg has exited, flushing its stdin fails: EPIPE on POSIX,
+        # EINVAL on Windows.
+        with suppress(OSError):
+            process.stdin.close()
+
+    @staticmethod
+    def _output_duration(stderr):
+        """The length of FFmpeg's output in seconds, from its last progress line."""
+        times = _OUTPUT_TIME.findall(stderr)
+        if not times:
+            return None
+        hours, minutes, seconds = times[-1]
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+    @staticmethod
+    def _find_conversion_problem(stderr, expected_duration):
+        """Describes why a finished conversion looks damaged, or returns None."""
+        text = stderr.decode(errors="replace")
+        # FFmpeg 6.0 and older spell it "Non-monotonous".
+        warnings = [
+            "Non-monotonic DTS" if name.startswith("Non-monoton") else name
+            for name in _DAMAGE_WARNINGS.findall(text)
+        ]
+        if warnings:
+            counts = {name: warnings.count(name) for name in dict.fromkeys(warnings)}
+            details = ", ".join(f"{count}x '{name}'" for name, count in counts.items())
+            return f"FFmpeg reported a damaged stream ({details})"
+
+        output_duration = VideoManagement._output_duration(stderr)
+        if expected_duration is not None:
+            if output_duration is None:
+                return "FFmpeg did not report how long the MP4 is"
+            if output_duration < expected_duration - _MAX_MISSING_SECONDS:
+                return (
+                    f"the MP4 is {output_duration:.0f}s long while "
+                    f"{expected_duration:.0f}s were recorded"
+                )
+        return None
 
     @staticmethod
     def convert_flv_to_mp4(file, bitrate=None, ffmpeg_path=None):
