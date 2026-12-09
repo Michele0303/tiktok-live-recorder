@@ -500,7 +500,15 @@ class TikTokRecorder:
 
         if self.use_telegram and mp4_file:
             # Imported here: telethon is only needed for -telegram (#502).
-            from upload.telegram import Telegram
+            # Without it, keep the MP4 and keep monitoring.
+            try:
+                from upload.telegram import Telegram
+            except ImportError as ex:
+                logger.error(
+                    f"Telegram upload skipped: {ex}. "
+                    "Install it with: python -m pip install telethon"
+                )
+                return
 
             Telegram().upload(mp4_file)
 

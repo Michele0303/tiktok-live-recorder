@@ -775,6 +775,25 @@ def test_telegram_uploads_the_converted_recording(
     assert uploads == expected_uploads
 
 
+def test_telegram_without_telethon_keeps_the_recording(monkeypatch, tmp_path):
+    recorder = TikTokRecorder(
+        RecorderConfig(
+            mode=Mode.MANUAL, cookies={}, output=str(tmp_path), use_telegram=True
+        )
+    )
+    recorder.tiktok = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True, False]
+    )
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: "TK_creator.mp4",
+    )
+    monkeypatch.setitem(sys.modules, "upload.telegram", None)
+
+    recorder.start_recording("creator", "123")  # must not raise
+
+
 def test_recorder_loads_without_telethon():
     # telethon is only needed for -telegram (#502).
     code = "import sys; sys.modules['telethon'] = None; import core.tiktok_recorder"
