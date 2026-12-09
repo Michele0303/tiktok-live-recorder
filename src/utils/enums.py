@@ -119,12 +119,10 @@ class Info(Enum):
         return iter(self.value)
 
     NEW_FEATURES = [
-        "Stopped on Ctrl+C before any video arrived, instead of opening another stream URL.",
-        "Stopped when a retry wait used up -duration before any video arrived.",
-        "Stopped followers-mode recordings on Ctrl+C even while they wait to reconnect.",
+        "Recorded again on installs without telethon: since 7.8.2 every recording failed with No module named 'telethon'.",
     ]
 
-    VERSION = "7.8.3"
+    VERSION = "7.8.4"
     BANNER = rf"""
 
   _____ _ _   _____    _     _    _           ___                   _         

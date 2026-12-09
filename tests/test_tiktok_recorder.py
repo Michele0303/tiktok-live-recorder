@@ -1,17 +1,20 @@
 import json
 import logging
+import subprocess
 import sys
 from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
 
 from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError  # noqa: E402
 from curl_cffi.requests.exceptions import Timeout as CurlTimeout  # noqa: E402
 
 import core.tiktok_recorder as tiktok_recorder  # noqa: E402
+import upload.telegram  # noqa: E402
 from core.tiktok_recorder import TikTokRecorder  # noqa: E402
 from utils.video_management import VideoManagement  # noqa: E402
 from utils.custom_exceptions import (  # noqa: E402
@@ -764,9 +767,34 @@ def test_telegram_uploads_the_converted_recording(
     )
     uploads = []
     monkeypatch.setattr(
-        tiktok_recorder, "Telegram", lambda: SimpleNamespace(upload=uploads.append)
+        upload.telegram, "Telegram", lambda: SimpleNamespace(upload=uploads.append)
     )
 
     recorder.start_recording("creator", "123")
 
     assert uploads == expected_uploads
+
+
+def test_telegram_without_telethon_keeps_the_recording(monkeypatch, tmp_path):
+    recorder = TikTokRecorder(
+        RecorderConfig(
+            mode=Mode.MANUAL, cookies={}, output=str(tmp_path), use_telegram=True
+        )
+    )
+    recorder.tiktok = FakeRecordingTikTokAPI(
+        ["https://cdn.example/live.flv"], [True, False]
+    )
+    monkeypatch.setattr(
+        VideoManagement,
+        "convert_to_mp4",
+        lambda file, bitrate, ffmpeg_path: "TK_creator.mp4",
+    )
+    monkeypatch.setitem(sys.modules, "upload.telegram", None)
+
+    recorder.start_recording("creator", "123")  # must not raise
+
+
+def test_recorder_loads_without_telethon():
+    # telethon is only needed for -telegram (#502).
+    code = "import sys; sys.modules['telethon'] = None; import core.tiktok_recorder"
+    subprocess.run([sys.executable, "-c", code], cwd=SRC, check=True)
