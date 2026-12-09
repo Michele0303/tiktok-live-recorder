@@ -6,6 +6,7 @@ from pathlib import Path
 import ffmpeg
 
 from utils.logger_manager import logger
+from utils.mp4_dimensions import fix_mp4_dimensions
 
 
 class VideoManagement:
@@ -152,6 +153,16 @@ class VideoManagement:
                 f"ffmpeg conversion failed: {e.stderr.decode() if hasattr(e, 'stderr') else str(e)}"
             )
             return
+
+        # Apple players decode past a resolution change only when each sample
+        # entry carries its own size.
+        try:
+            fix_mp4_dimensions(output_file)
+        except OSError as e:
+            logger.error(
+                f"Cannot correct the picture sizes in {output_file}: {e}. "
+                "Apple players may stop where the resolution changes."
+            )
 
         os.remove(file)
         logger.info(f"Finished converting {Path(output_file).resolve()}\n")
