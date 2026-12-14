@@ -780,3 +780,18 @@ def test_recording_that_got_shorter_after_planning_is_an_error(tmp_path):
 
     with pytest.raises(OSError):
         write_flv_stitch(src, plan, io.BytesIO())
+
+
+def test_cut_back_to_a_resend_with_a_hole_is_reported_as_a_problem(tmp_path):
+    first = preamble() + frames(1_000, 5_000)
+    # The first connection is cut at 2 s, and its 3 to 4.5 s go with the cut.
+    holed = preamble() + frames(2_000, 3_000) + frames(4_500, 6_000)
+    whole = preamble() + frames(2_000, 6_000)
+
+    lost, _ = stitch(tmp_path, first, holed)
+    kept, _ = stitch(tmp_path, first, whole)
+
+    assert lost.problems == [
+        "a connection was cut back to a reconnect that lacks its media"
+    ]
+    assert kept.problems == []

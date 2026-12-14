@@ -279,10 +279,7 @@ def _place_runs(runs, report):
             for track, ts in connection.first.items():
                 if track not in connection.skip:
                     later[track] = min(ts, later.get(track, ts))
-        if any(_left_out_media(run)):
-            report.problems.append(
-                "a reconnect was left out although it holds media the others lack"
-            )
+        report.problems.extend(dict.fromkeys(_left_out_media(run)))
         kept = [(c, t) for c in run for t in c.first if t not in c.skip]
         if previous_end is not None:
             offset = previous_end + 1 - min(c.first[t] for c, t in kept)
@@ -297,28 +294,45 @@ def _place_runs(runs, report):
 
 
 def _left_out_media(run):
-    """Yields each connection of a run whose left-out frames nothing else writes."""
-    # Frames before a connection's first keyframe count only when it has none.
-    written = {}  # track -> [start, end) spans the kept connections hold
+    """Yields why frames that a run leaves out are written by nothing else."""
+    # A skipped track is left out whole, a cut track from its cut on. Frames
+    # before a connection's first keyframe count only when it has none.
+    written = {}  # track -> [start, end) spans the stitch writes
     for connection in run:
         for track, first in connection.first.items():
             if track not in connection.skip:
-                written.setdefault(track, []).extend(_spans(connection, track, first))
+                end = connection.cut.get(track, float("inf"))
+                written.setdefault(track, []).extend(
+                    _spans(connection, track, first, end)
+                )
+    written = {track: _merge(spans) for track, spans in written.items()}
     for connection in run:
-        for track in connection.skip:
-            start = connection.first.get(track, connection.earliest[track])
-            merged = _merge(written.get(track, []))
+        for track in connection.last:
+            if track in connection.skip:
+                start = connection.first.get(track, connection.earliest[track])
+                problem = (
+                    "a reconnect was left out although it holds media the others lack"
+                )
+            elif track in connection.cut:
+                start = connection.cut[track]
+                problem = (
+                    "a connection was cut back to a reconnect that lacks its media"
+                )
+            else:
+                continue
             if not all(
-                any(lo <= span_lo and span_hi <= hi for lo, hi in merged)
+                any(
+                    lo <= span_lo and span_hi <= hi for lo, hi in written.get(track, [])
+                )
                 for span_lo, span_hi in _spans(connection, track, start)
             ):
-                yield connection
-                break
+                yield problem
 
 
-def _spans(connection, track, start):
-    """The stretches of a track that a connection holds from `start` on."""
-    return [(max(lo, start), hi) for lo, hi in connection.spans[track] if hi > start]
+def _spans(connection, track, start, end=float("inf")):
+    """The stretches of a track that a connection holds in [start, end)."""
+    spans = ((max(lo, start), min(hi, end)) for lo, hi in connection.spans[track])
+    return [(lo, hi) for lo, hi in spans if lo < hi]
 
 
 def _merge(spans):
