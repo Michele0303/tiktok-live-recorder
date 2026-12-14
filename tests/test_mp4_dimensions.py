@@ -1,3 +1,4 @@
+import io
 import shutil
 import struct
 import subprocess
@@ -15,7 +16,7 @@ from utils.mp4_dimensions import (  # noqa: E402
     fix_mp4_dimensions,
     sps_picture_size,
 )
-from utils.video_management import VideoManagement  # noqa: E402
+from utils.video_management import VideoManagement, _PipeWriter  # noqa: E402
 
 # SPS NAL units from TikTok streams and from libx264 in various modes.
 SPS_640x1280 = "2764001fac131a482802869a83038320000003002000000641e2c4b240"
@@ -483,40 +484,77 @@ def two_configs(sizes, change_at):
     return configs
 
 
-def test_flv_video_configs_records_where_each_config_starts(tmp_path):
+def test_flv_video_configs_records_where_each_config_starts():
     first, second = avcc_record(SPS_640x1280), avcc_record(SPS_720x1280)
-    recording = tmp_path / "recording.flv"
-    recording.write_bytes(
-        FLV_HEADER
-        + flv_tag(18, b"\x02\x00\x0aonMetaData")
-        + flv_config(first)
-        + flv_tag(8, b"\xaf\x01" + bytes(7))
-        + flv_frame(10, keyframe=True)
-        + flv_frame(20)
-        + flv_config(first)  # repeated, as each reconnect does
-        + flv_frame(0)  # empty frames make no sample
-        + flv_frame(30)
-        + flv_config(second)
-        + flv_config(first)  # replaced before any frame used it
-        + flv_config(second)
-        + flv_frame(40, keyframe=True)
-        + flv_tag(9, b"\x17\x02\x00\x00\x00")  # end of sequence
-        + flv_frame(50)[:-9]  # the file ends inside this tag
-    )
-
-    configs = FlvVideoConfigs.of_file(recording)
+    configs = FlvVideoConfigs()
+    for tag in (
+        FLV_HEADER,
+        flv_tag(18, b"\x02\x00\x0aonMetaData"),
+        flv_config(first),
+        flv_tag(8, b"\xaf\x01" + bytes(7)),
+        flv_frame(10, keyframe=True),
+        flv_frame(20),
+        flv_config(first),  # repeated
+        flv_frame(0),  # empty frames make no sample
+        flv_frame(30),
+        flv_config(second),
+        flv_config(first),  # replaced before any frame used it
+        flv_config(second),
+        flv_frame(40, keyframe=True),
+        flv_tag(9, b"\x17\x02\x00\x00\x00"),  # end of sequence
+    ):
+        configs.add(tag[:11], tag[11:-4])
 
     assert configs.records == [first, second]
-    # FFmpeg makes a sample of what there is of the last frame.
-    assert list(configs.sizes) == [10, 20, 30, 40, 45]
+    assert list(configs.sizes) == [10, 20, 30, 40]
     assert configs.changes == [(0, 0), (3, 1)]
 
 
-def test_flv_video_configs_of_a_file_that_is_not_flv_are_empty(tmp_path):
-    recording = tmp_path / "recording.ts"
-    recording.write_bytes(b"G" + bytes(187))
+def test_keyframes_get_the_parameter_sets_of_their_config():
+    sps = bytes.fromhex(SPS_720x1280)
+    sets = struct.pack(">I", len(sps)) + sps + struct.pack(">I", len(PPS)) + PPS
+    configs = FlvVideoConfigs()
+    keyframe, frame = flv_frame(10, keyframe=True), flv_frame(10)
+    # Nothing to add before the stream's first configuration.
+    assert configs.with_parameter_sets(keyframe) == keyframe
+    for record in (avcc_record(SPS_640x1280), avcc_record(SPS_720x1280)):
+        config = flv_config(record)
+        configs.add(config[:11], config[11:-4])
+        assert configs.with_parameter_sets(config) == config
 
-    assert FlvVideoConfigs.of_file(recording).changes == []
+    assert configs.with_parameter_sets(frame) == frame
+    assert configs.with_parameter_sets(keyframe) == flv_tag(
+        9, b"\x17\x01\x00\x00\x00" + sets + bytes(10)
+    )
+
+
+def test_keyframe_of_an_unreadable_config_is_left_as_it_is():
+    configs = FlvVideoConfigs()
+    config = flv_config(avcc_record(SPS_640x1280)[:20])
+    configs.add(config[:11], config[11:-4])
+    keyframe = flv_frame(10, keyframe=True)
+
+    assert configs.with_parameter_sets(keyframe) == keyframe
+
+
+def test_pipe_writer_puts_parameter_sets_in_band_and_counts_them():
+    pipe = io.BytesIO()
+    configs = FlvVideoConfigs()
+    writer = _PipeWriter(pipe, configs, in_band=True)
+    tags = [
+        FLV_HEADER,
+        flv_config(avcc_record(SPS_640x1280)),
+        flv_frame(10, keyframe=True),
+        flv_frame(20),
+    ]
+    for tag in tags:
+        writer.write(tag)
+
+    sps = bytes.fromhex(SPS_640x1280)
+    added = 4 + len(sps) + 4 + len(PPS)
+    assert len(pipe.getvalue()) == sum(map(len, tags)) + added
+    # The sizes are those of the samples FFmpeg will write.
+    assert list(configs.sizes) == [10 + added, 20]
 
 
 def test_adds_the_sample_entry_ffmpeg_left_out(tmp_path):
@@ -746,6 +784,12 @@ def test_converted_resolution_change_labels_each_entry_with_its_size(
         text=True,
     )
     assert probe.stdout.strip() == "N/A"
+    # The second encode's one keyframe carries its SPS for players that read only
+    # the first sample entry.
+    second_config = next(tag for kind, _, tag in _flv_tags(second) if kind == 9)[16:]
+    sps_size = struct.unpack(">H", second_config[6:8])[0]
+    sps = second_config[8 : 8 + sps_size]
+    assert Path(output).read_bytes().count(struct.pack(">I", sps_size) + sps) == 1
     # FFmpeg before 8.0 loses the second configuration; its frames decode again.
     decode = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", output, "-map", "0:v", "-f", "null", "-"],

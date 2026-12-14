@@ -50,6 +50,7 @@ class _Connection:
     skip: set = field(default_factory=set)  # tracks earlier connections cover
     spans: dict = field(default_factory=dict)  # track -> [start, end) without holes
     rewound: bool = False  # timestamps went back inside the connection
+    video_setups: set = field(default_factory=set)  # bodies of H.264 setup tags
 
 
 @dataclass
@@ -60,6 +61,7 @@ class FlvStitch:
     connections: list  # the connections that hold frames
     parts: int  # FLV streams in the file, with or without frames
     report: StitchReport
+    video_setups: int = 0  # different H.264 setup tags in the recording
 
 
 def plan_flv_stitch(src) -> FlvStitch | None:
@@ -92,7 +94,11 @@ def plan_flv_stitch(src) -> FlvStitch | None:
         # went back it also drops frames that nothing else holds.
         report.problems.append("timestamps went back inside a stream connection")
     return FlvStitch(
-        header, [c for c in connections if c.first], len(connections), report
+        header,
+        [c for c in connections if c.first],
+        len(connections),
+        report,
+        len(set().union(*(c.video_setups for c in connections))),
     )
 
 
@@ -165,6 +171,8 @@ def _index(file, file_size):
 
         file.seek(pos + _TAG_HEADER_SIZE)
         start = file.read(min(size, 2))
+        if tag_type == _VIDEO and start == b"\x17\x00":
+            connection.video_setups.add(file.read(size - 2))
         ts = _timestamp(head)
         if _is_media(tag_type, start):
             keyframe = _is_keyframe(tag_type, start)

@@ -13,6 +13,10 @@
 # The frames themselves are copied whole. The FLV still holds the configurations, so
 # the entries are added from it: the track's chunks are split where the
 # configuration changes and each chunk is pointed at its entry.
+#
+# Browsers and several other players read only a track's first sample entry, but
+# follow an SPS and PPS that arrive inside the frames. So when a recording changes
+# configuration, each keyframe is also given the SPS and PPS of its configuration.
 
 import os
 import struct
@@ -20,7 +24,6 @@ from array import array
 
 _AVC_ENTRIES = (b"avc1", b"avc3")
 _CONTAINERS = (b"moov", b"trak", b"mdia", b"minf", b"stbl")
-_FLV_HEADER_SIZE = 13  # 9-byte header and the first PreviousTagSize
 _FLV_TAG_HEADER_SIZE = 11
 _FLV_VIDEO = 9
 _FLV_AVC = 7
@@ -102,34 +105,29 @@ class FlvVideoConfigs:
             if size:
                 self.sizes.append(size)
 
-    @classmethod
-    def of_file(cls, path):
-        """Reads the configurations of the FLV file at `path`."""
-        configs = cls()
-        file_size = os.path.getsize(path)
-        with open(path, "rb") as file:
-            if file.read(4) != b"FLV\x01":
-                return configs
-            pos = _FLV_HEADER_SIZE
-            while True:
-                file.seek(pos)
-                head = file.read(_FLV_TAG_HEADER_SIZE)
-                body_size = int.from_bytes(head[1:4], "big")
-                end = pos + _FLV_TAG_HEADER_SIZE + body_size + 4
-                if len(head) < _FLV_TAG_HEADER_SIZE:
-                    return configs
-                if end > file_size:
-                    # FFmpeg makes a sample of the part of a frame that the file
-                    # ends inside.
-                    body_size = file_size - pos - _FLV_TAG_HEADER_SIZE
-                    head = head[:1] + body_size.to_bytes(3, "big") + head[4:]
-                body = file.read(min(body_size, _FLV_AVC_PREFIX))
-                if head[0] & 0x1F == _FLV_VIDEO and body[1:2] == b"\0":
-                    body += file.read(body_size - len(body))
-                configs.add(head, body)
-                if end > file_size:
-                    return configs
-                pos = end
+    def with_parameter_sets(self, tag):
+        """A keyframe's tag with the current SPS and PPS before its NAL units."""
+        # Any other tag is returned as it is.
+        if not (
+            self.changes
+            and tag[0] & 0x1F == _FLV_VIDEO
+            and tag[_FLV_TAG_HEADER_SIZE : _FLV_TAG_HEADER_SIZE + 2] == b"\x17\x01"
+        ):
+            return tag
+        payload = _FLV_TAG_HEADER_SIZE + _FLV_AVC_PREFIX
+        body = (
+            tag[_FLV_TAG_HEADER_SIZE:payload]
+            + _parameter_sets(self.records[self.changes[-1][1]])
+            + tag[payload:-4]
+        )
+        size = len(body)
+        return (
+            tag[:1]
+            + size.to_bytes(3, "big")
+            + tag[4:_FLV_TAG_HEADER_SIZE]
+            + body
+            + (_FLV_TAG_HEADER_SIZE + size).to_bytes(4, "big")
+        )
 
     def of_samples(self, sizes):
         """The record number of each sample, given the samples' sizes, or None."""
@@ -146,6 +144,28 @@ class FlvVideoConfigs:
             start, end = max(start, skipped), min(end, skipped + count)
             records.extend([number] * (end - start))
         return records if len(records) == count else None
+
+
+def _parameter_sets(record):
+    """The SPS and PPS of an avcC record as NAL units behind their length."""
+    # Empty when the record cannot be read.
+    try:
+        length_size = (record[4] & 3) + 1
+        units = []
+        pos = 5
+        for mask in (0x1F, 0xFF):  # the SPS count, then the PPS count
+            count = record[pos] & mask
+            pos += 1
+            for _ in range(count):
+                size = struct.unpack(">H", record[pos : pos + 2])[0]
+                unit = record[pos + 2 : pos + 2 + size]
+                if len(unit) < size:
+                    return b""
+                units.append(size.to_bytes(length_size, "big") + unit)
+                pos += 2 + size
+    except (IndexError, struct.error, OverflowError):
+        return b""
+    return b"".join(units)
 
 
 def add_sample_entries(path, configs):

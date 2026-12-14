@@ -34,12 +34,15 @@ class _PipeClosed(Exception):
 class _PipeWriter:
     """FFmpeg's stdin. A failed write means FFmpeg stopped reading."""
 
-    def __init__(self, pipe, configs):
+    def __init__(self, pipe, configs, in_band):
         self._pipe = pipe
         self._configs = configs
+        self._in_band = in_band
 
     def write(self, data):
         # The stitcher writes one whole tag at a time.
+        if self._in_band:
+            data = self._configs.with_parameter_sets(data)
         tag = memoryview(data)
         self._configs.add(tag[:11], tag[11:-4])
         try:
@@ -206,11 +209,13 @@ class VideoManagement:
                 output_args["c:a"] = "copy"
 
             cmd = ffmpeg_path or "ffmpeg"
-            configs = None
-            if stitch and stitch.parts > 1:
-                configs = FlvVideoConfigs()
+            configs = FlvVideoConfigs()
+            # Players that read only the first sample entry of an MP4 take a
+            # later configuration from the frames.
+            in_band = bool(stitch) and not bitrate and stitch.video_setups > 1
+            if stitch and (stitch.parts > 1 or in_band):
                 stderr = VideoManagement._convert_stitched(
-                    file, stitch, output_file, output_args, cmd, configs
+                    file, stitch, output_file, output_args, cmd, configs, in_band
                 )
             else:
                 _, stderr = (
@@ -231,8 +236,6 @@ class VideoManagement:
         has_all_entries = bool(bitrate)
         try:
             if not bitrate:
-                if configs is None:
-                    configs = FlvVideoConfigs.of_file(file)
                 has_all_entries = add_sample_entries(output_file, configs)
             fix_mp4_dimensions(output_file)
         except OSError as e:
@@ -292,9 +295,12 @@ class VideoManagement:
         return stitch, "; ".join(report.problems)
 
     @staticmethod
-    def _convert_stitched(file, stitch, output_file, output_args, cmd, configs):
+    def _convert_stitched(
+        file, stitch, output_file, output_args, cmd, configs, in_band
+    ):
         """Pipes the stitched recording into FFmpeg. Returns FFmpeg's stderr."""
-        # `configs` collects the video configurations of the frames it pipes.
+        # `configs` collects the video configurations of the frames it pipes. With
+        # `in_band`, each keyframe gets the SPS and PPS of its configuration.
         process = (
             ffmpeg.input("pipe:", format="flv")
             .output(output_file, **output_args)
@@ -306,7 +312,7 @@ class VideoManagement:
         reader.start()
         stopped_reading = False
         try:
-            writer = _PipeWriter(process.stdin, configs)
+            writer = _PipeWriter(process.stdin, configs, in_band)
             write_flv_stitch(file, stitch, writer)
             writer.flush()
         except _PipeClosed:
