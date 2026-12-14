@@ -119,7 +119,9 @@ class Info(Enum):
         return iter(self.value)
 
     NEW_FEATURES = [
-        "Recorded again on installs without telethon: since 7.8.2 every recording failed with No module named 'telethon'.",
+        "Joined recordings made over several connections: the MP4 no longer repeats the seconds around a reconnect.",
+        "Kept MP4 recordings playable after a resolution or orientation change in the live.",
+        "Joined a stream that TikTok starts again inside one connection, which left a glitch in the MP4.",
     ]
 
     VERSION = "7.8.5"
