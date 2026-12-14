@@ -389,7 +389,7 @@ def test_conversion_reports_a_failed_size_fix(monkeypatch, tmp_path, caplog):
             return self
 
         def run(self, **kwargs):
-            pass
+            return b"", b""
 
     def failing_fix(path):
         raise PermissionError("locked")
