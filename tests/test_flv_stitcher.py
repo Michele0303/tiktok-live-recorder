@@ -171,6 +171,27 @@ def test_new_encode_sent_inside_a_connection_keeps_its_setup_and_frames(tmp_path
     assert media(tags, VIDEO) == list(range(1_000, 5_000, 40))
 
 
+def test_setup_sent_again_is_kept_when_audio_comes_before_the_keyframe(tmp_path):
+    recording = (
+        preamble(b"old")
+        + frames(1_000, 5_000)
+        + video_config(b"new")
+        + audio(2_965)
+        + audio(2_985)
+        + frames(3_000, 7_000, payload=b"-new")
+    )
+
+    report, out = stitch(tmp_path, recording)
+
+    tags = parse(out)
+    new_config = tags.index((VIDEO, 2_960, b"\x17\x00\x00\x00\x00new"))
+    first_new = tags.index((VIDEO, 3_000, b"\x17\x01\x00\x00\x00v3000-new"))
+    assert new_config < first_new
+    assert media(tags, VIDEO) == list(range(1_000, 7_000, 40))
+    assert media(tags, AUDIO) == sorted(set(media(tags, AUDIO)))
+    assert report.problems == []
+
+
 def test_frame_that_is_no_keyframe_does_not_start_a_resend(tmp_path):
     # Nothing can be decoded from it, so the earlier copy must stay.
     recording = (

@@ -1,3 +1,4 @@
+import copy
 import os
 from dataclasses import dataclass, field
 
@@ -133,6 +134,8 @@ def _index(file, file_size):
             has_media = False
             zero_tracks = connection.zero_tracks
             setup_start = None  # where the setup tags before the next frame start
+            newest = {}  # track -> highest timestamp seen
+            before_resend = None  # the connection as it was at `setup_start`
         file.seek(pos)
         head = file.read(_FLV_HEADER_SIZE)
         if len(head) < _TAG_HEADER_SIZE:
@@ -189,10 +192,18 @@ def _index(file, file_size):
                 # The server started the stream again without closing the
                 # connection: it sends the last seconds again from a keyframe,
                 # after any setup tags. That is a reconnect without an FLV header.
+                if before_resend:
+                    connection = connections[-1] = before_resend
                 pos = connection.end = pos if setup_start is None else setup_start
                 connection = None
                 continue
-            setup_start = None
+            # Audio sent again may come between the setup tags and the keyframe.
+            # It belongs to the next connection if that keyframe follows.
+            if not 0 < newest.get(tag_type, ts) - ts <= _RESEND_LIMIT_MS:
+                setup_start = before_resend = None
+            elif setup_start is not None and not before_resend:
+                before_resend = copy.deepcopy(connection)
+            newest[tag_type] = max(ts, newest.get(tag_type, ts))
             if not has_media and ts == 0 and not keyframe:
                 zero_tracks.add(tag_type)
             else:
