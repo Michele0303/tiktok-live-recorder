@@ -479,6 +479,23 @@ def test_new_encode_on_reconnect_keeps_its_setup_and_frames(tmp_path):
     assert media(tags, VIDEO) == list(range(1_000, 5_000, 40))
 
 
+def test_plan_counts_the_different_video_setups(tmp_path):
+    src = tmp_path / "TK_user_flv.mp4"
+    src.write_bytes(
+        HEADER
+        + preamble()
+        + frames(0, 2000)
+        + video_config(b"new")
+        + frames(2000, 4000)
+        # The reconnect repeats a setup the recording already holds.
+        + HEADER
+        + preamble(b"new")
+        + frames(3000, 6000)
+    )
+
+    assert plan_flv_stitch(src).video_setups == 2
+
+
 def test_setup_change_inside_the_resent_part_is_written_once(tmp_path):
     # The encoder switched to "new" at 2.5 s, inside the part both connections hold.
     def run(start, end):
