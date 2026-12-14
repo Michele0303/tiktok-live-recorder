@@ -68,11 +68,12 @@ def plan_flv_stitch(src) -> FlvStitch | None:
     """Decides how to join the FLV streams that connections appended to `src`."""
     # Returns None when `src` is not FLV. Each connection starts with its own FLV
     # header and setup tags, and resends the last seconds before the previous
-    # connection ended. Where a later connection continues a track past the earlier
-    # ones, the earlier copy is cut back to where it starts the track: video at its
-    # first keyframe, audio at its first frame. A connection that adds nothing to a
-    # track is left out of it. A connection that restarted its timestamps continues
-    # after the earlier ones.
+    # connection ended. A stream that starts again inside a connection, up to ten
+    # seconds back, counts as a connection too. Where a later connection continues
+    # a track past the earlier ones, the earlier copy is cut back to where it
+    # starts the track: video at its first keyframe, audio at its first frame. A
+    # connection that adds nothing to a track is left out of it. A connection that
+    # restarted its timestamps continues after the earlier ones.
     with open(src, "rb", buffering=_BUFFER_SIZE) as file:
         header = file.read(_FLV_HEADER_SIZE)
         if not _is_flv_header(header):
@@ -131,6 +132,7 @@ def _index(file, file_size):
             connections.append(connection)
             has_media = False
             zero_tracks = connection.zero_tracks
+            setup_start = None  # where the setup tags before the next frame start
         file.seek(pos)
         head = file.read(_FLV_HEADER_SIZE)
         if len(head) < _TAG_HEADER_SIZE:
@@ -174,8 +176,23 @@ def _index(file, file_size):
         if tag_type == _VIDEO and start == b"\x17\x00":
             connection.video_setups.add(file.read(size - 2))
         ts = _timestamp(head)
-        if _is_media(tag_type, start):
+        if not _is_media(tag_type, start):
+            if setup_start is None:
+                setup_start = pos
+        else:
             keyframe = _is_keyframe(tag_type, start)
+            if (
+                tag_type == _VIDEO
+                and keyframe
+                and 0 < connection.last.get(_VIDEO, ts) - ts <= _RESEND_LIMIT_MS
+            ):
+                # The server started the stream again without closing the
+                # connection: it sends the last seconds again from a keyframe,
+                # after any setup tags. That is a reconnect without an FLV header.
+                pos = connection.end = pos if setup_start is None else setup_start
+                connection = None
+                continue
+            setup_start = None
             if not has_media and ts == 0 and not keyframe:
                 zero_tracks.add(tag_type)
             else:
