@@ -41,6 +41,7 @@ class _Connection:
     last: dict = field(default_factory=dict)  # track -> last frame
     earliest: dict = field(default_factory=dict)  # track -> first frame of any kind
     zero_start: bool = False  # frames stamped 0 belong to the timeline
+    zero_tracks: set = field(default_factory=set)  # frames stamped 0 before any other
     offset: int = 0  # ms added to the connection's timestamps
     cut: dict = field(default_factory=dict)  # track -> first timestamp dropped
     skip: set = field(default_factory=set)  # tracks earlier connections cover
@@ -75,6 +76,12 @@ def plan_flv_stitch(src) -> FlvStitch | None:
         report.problems.append(f"{skipped} bytes of unreadable data were skipped")
     if not report.connections:
         report.problems.append("the recording holds no audio or video frames")
+    elif any(c.zero_tracks and not c.earliest for c in connections):
+        # Frames stamped 0 are placed by the frames after them; without any,
+        # their place on the timeline is unknown.
+        report.problems.append(
+            "a stream connection was left out although it holds frames stamped 0"
+        )
     return FlvStitch(
         header, [c for c in connections if c.first], len(connections), report
     )
@@ -108,7 +115,7 @@ def _index(file, file_size):
             connection = _Connection(pos)
             connections.append(connection)
             has_media = False
-            zero_tracks = set()  # tracks with frames stamped 0 before any other
+            zero_tracks = connection.zero_tracks
         file.seek(pos)
         head = file.read(_FLV_HEADER_SIZE)
         if len(head) < _TAG_HEADER_SIZE:

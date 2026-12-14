@@ -551,6 +551,34 @@ def test_frames_stamped_zero_among_setup_tags_are_dropped(tmp_path):
     assert report.restarts == 0
 
 
+BROKEN_TAG = b"\x09\x00\x00\x05" + b"\xff" * 40
+
+
+@pytest.mark.parametrize(
+    "ending, problems",
+    [
+        ([], []),
+        ([preamble() + frames(1_960, 3_000)], []),
+        (
+            [BROKEN_TAG, preamble() + frames(1_960, 3_000)],
+            [f"{len(BROKEN_TAG)} bytes of unreadable data were skipped"],
+        ),
+    ],
+    ids=["end of file", "next connection", "broken tag"],
+)
+def test_connection_with_only_frames_stamped_zero_is_reported_as_a_problem(
+    tmp_path, ending, problems
+):
+    first = preamble() + frames(1_000, 2_000)
+    second = preamble() + audio(0)
+
+    report, _ = stitch(tmp_path, first, second, *ending)
+
+    assert report.problems == problems + [
+        "a stream connection was left out although it holds frames stamped 0"
+    ]
+
+
 def test_timeline_that_starts_at_zero_keeps_its_first_frames(tmp_path):
     first = preamble() + frames(600_000, 602_000)
     second = preamble() + audio(0) + video(0, key=True) + audio(20) + frames(40, 2_000)
