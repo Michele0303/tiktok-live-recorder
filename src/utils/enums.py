@@ -122,7 +122,7 @@ class Info(Enum):
         "Recorded again on installs without telethon: since 7.8.2 every recording failed with No module named 'telethon'.",
     ]
 
-    VERSION = "7.8.4"
+    VERSION = "7.8.5"
     BANNER = rf"""
 
   _____ _ _   _____    _     _    _           ___                   _         
