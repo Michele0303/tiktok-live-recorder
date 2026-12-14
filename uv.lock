@@ -813,7 +813,7 @@ wheels = [
 
 [[package]]
 name = "tiktok-live-recorder"
-version = "7.8.4"
+version = "7.8.5"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
