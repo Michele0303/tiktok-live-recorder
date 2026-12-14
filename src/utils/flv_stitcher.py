@@ -126,6 +126,7 @@ def _index(file, file_size):
     connections = []
     connection = None
     skipped = 0
+    before_resend = None
     pos = _FLV_HEADER_SIZE
     while True:
         if connection is None:
