@@ -343,13 +343,8 @@ def _copy(file, out, connections):
         file.seek(connection.start)
         pos = connection.start
         while pos < connection.end:
-            head = file.read(_TAG_HEADER_SIZE)
-            size = int.from_bytes(head[1:4], "big")
-            body = file.read(size)
-            file.read(_PREV_TAG_SIZE)
-            if len(head) < _TAG_HEADER_SIZE or len(body) < size:
-                raise OSError("it got shorter while it was converted")
-            pos += _TAG_HEADER_SIZE + size + _PREV_TAG_SIZE
+            head, body = _read_tag(file)
+            pos += _TAG_HEADER_SIZE + len(body) + _PREV_TAG_SIZE
             tag_type = head[0] & 0x1F
             raw_ts = _timestamp(head)
             ts = raw_ts + connection.offset
@@ -391,6 +386,17 @@ def _copy(file, out, connections):
                 newest = ts if newest is None else max(newest, ts)
 
             out.write(_encode(head, ts, body))
+
+
+def _read_tag(file):
+    """Reads the header and body of the tag at the file's position."""
+    head = file.read(_TAG_HEADER_SIZE)
+    size = int.from_bytes(head[1:4], "big")
+    body = file.read(size)
+    file.read(_PREV_TAG_SIZE)
+    if len(head) < _TAG_HEADER_SIZE or len(body) < size:
+        raise OSError("it got shorter while it was converted")
+    return head, body
 
 
 def _timestamp(head):
