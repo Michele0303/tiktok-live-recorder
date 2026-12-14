@@ -416,6 +416,35 @@ def test_ffmpeg_that_stops_reading_keeps_the_recording(
     assert "Cannot read" not in caplog.text
 
 
+def test_failed_last_flush_to_ffmpeg_keeps_the_recording(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "TK_creator_2026.08.12_12-00-00_flv.mp4"
+    source.write_bytes(_flv_connection(1_000, 3_000) + _flv_connection(2_000, 5_000))
+    _fake_conversion(monkeypatch)
+
+    def fail():
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(FakePipe, "flush", lambda self: fail())
+
+    assert VideoManagement.convert_to_mp4(str(source)) is None
+
+    assert source.exists()
+    assert "FFmpeg stopped reading before the end" in caplog.text
+
+
+def test_recording_named_like_its_mp4_is_left_alone(monkeypatch, tmp_path, caplog):
+    source = tmp_path / "recording.mp4"
+    data = _flv_connection(1_000, 3_000) + _flv_connection(2_000, 5_000)
+    source.write_bytes(data)
+    inputs, processes = _fake_conversion(monkeypatch)
+
+    assert VideoManagement.convert_to_mp4(str(source)) is None
+
+    assert source.read_bytes() == data
+    assert not inputs and not processes
+    assert "already has the name of its MP4" in caplog.text
+
+
 @pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
 def test_error_while_reading_the_recording_for_ffmpeg_stops_it(
     monkeypatch, tmp_path, caplog, error
@@ -605,18 +634,15 @@ def test_reconnect_with_resent_frames_converts_cleanly(monkeypatch, tmp_path, ca
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs FFmpeg")
-def test_reconnect_whose_timestamps_restart_converts_both_parts(
-    monkeypatch, tmp_path, caplog
-):
+def test_reconnect_whose_timestamps_restart_converts_both_parts(tmp_path, caplog):
     clip = _ffmpeg_flv_clip(15)
     recording = tmp_path / "TK_restart_2026.08.12_12-00-00_flv.mp4"
     recording.write_bytes(clip + clip)
 
-    durations = _spy_output_duration(monkeypatch)
-
     result = VideoManagement.convert_to_mp4(str(recording))
 
-    assert not recording.exists(), caplog.text
+    # Kept: a resend longer than 10 s looks the same.
+    assert recording.exists() and "timestamp restart" in caplog.text
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
         + [result],
@@ -624,4 +650,3 @@ def test_reconnect_whose_timestamps_restart_converts_both_parts(
         text=True,
     )
     assert abs(float(probe.stdout) - 30) < 0.2
-    assert abs(durations[0] - 30) < 0.2

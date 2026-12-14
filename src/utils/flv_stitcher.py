@@ -13,6 +13,9 @@ _RESEND_LIMIT_MS = 10_000
 _LONG_RESEND_MS = 5_000
 # Frames stamped 0 start the timeline only when the next frames follow closely.
 _ZERO_START_MS = 1_000
+# Timestamps of one track further apart than this leave a hole in a connection;
+# timestamps that go further back than this make its cuts unreliable.
+_GAP_MS = 1_000
 # A partial tag left by a broken connection is assumed shorter than this; a
 # longer span counts as skipped data.
 _MAX_PARTIAL_TAG = 1 << 20
@@ -45,6 +48,8 @@ class _Connection:
     offset: int = 0  # ms added to the connection's timestamps
     cut: dict = field(default_factory=dict)  # track -> first timestamp dropped
     skip: set = field(default_factory=set)  # tracks earlier connections cover
+    spans: dict = field(default_factory=dict)  # track -> [start, end) without holes
+    rewound: bool = False  # timestamps went back inside the connection
 
 
 @dataclass
@@ -82,6 +87,10 @@ def plan_flv_stitch(src) -> FlvStitch | None:
         report.problems.append(
             "a stream connection was left out although it holds frames stamped 0"
         )
+    if report.connections > 1 and any(c.rewound for c in connections):
+        # A cut drops everything from its timestamp on, so after timestamps
+        # went back it also drops frames that nothing else holds.
+        report.problems.append("timestamps went back inside a stream connection")
     return FlvStitch(
         header, [c for c in connections if c.first], len(connections), report
     )
@@ -146,7 +155,8 @@ def _index(file, file_size):
             connection = None
             found = _find_flv_header(file, pos + 1)
             resume = file_size if found is None else found
-            if resume > end or resume - pos > _MAX_PARTIAL_TAG:
+            # A header right at the tag's end means the whole tag is there.
+            if resume >= end or resume - pos > _MAX_PARTIAL_TAG:
                 skipped += resume - pos
             if found is None:
                 break
@@ -167,9 +177,17 @@ def _index(file, file_size):
                     if connection.zero_start and _AUDIO in zero_tracks:
                         connection.first[_AUDIO] = connection.last[_AUDIO] = 0
                         connection.earliest[_AUDIO] = 0
+                        connection.spans[_AUDIO] = [[0, 1]]
                 if tag_type == _AUDIO or keyframe:
                     connection.first.setdefault(tag_type, ts)
                 connection.earliest.setdefault(tag_type, ts)
+                spans = connection.spans.setdefault(tag_type, [])
+                ahead = ts - connection.last.get(tag_type, ts)
+                if spans and 0 <= ahead <= _GAP_MS:
+                    spans[-1][1] = ts + 1
+                else:
+                    spans.append([ts, ts + 1])
+                    connection.rewound |= ahead < -_GAP_MS
                 connection.last[tag_type] = ts
         pos = end
         connection.end = pos
@@ -219,6 +237,10 @@ def _group_runs(connections, report):
         if reach is None or reach - start > _RESEND_LIMIT_MS:
             if reach is not None:
                 report.restarts += 1
+                report.problems.append(
+                    f"a reconnect went {(reach - start) / 1000:.1f}s back and was "
+                    "joined as a timestamp restart, which may have been a long resend"
+                )
             runs.append([])
             covered = {}
         elif start < reach:
@@ -281,18 +303,22 @@ def _left_out_media(run):
     for connection in run:
         for track, first in connection.first.items():
             if track not in connection.skip:
-                written.setdefault(track, []).append(
-                    (first, connection.last[track] + 1)
-                )
+                written.setdefault(track, []).extend(_spans(connection, track, first))
     for connection in run:
         for track in connection.skip:
             start = connection.first.get(track, connection.earliest[track])
-            end = connection.last[track] + 1
-            if not any(
-                lo <= start and end <= hi for lo, hi in _merge(written.get(track, []))
+            merged = _merge(written.get(track, []))
+            if not all(
+                any(lo <= span_lo and span_hi <= hi for lo, hi in merged)
+                for span_lo, span_hi in _spans(connection, track, start)
             ):
                 yield connection
                 break
+
+
+def _spans(connection, track, start):
+    """The stretches of a track that a connection holds from `start` on."""
+    return [(max(lo, start), hi) for lo, hi in connection.spans[track] if hi > start]
 
 
 def _merge(spans):
@@ -321,6 +347,8 @@ def _copy(file, out, connections):
             size = int.from_bytes(head[1:4], "big")
             body = file.read(size)
             file.read(_PREV_TAG_SIZE)
+            if len(head) < _TAG_HEADER_SIZE or len(body) < size:
+                raise OSError("it got shorter while it was converted")
             pos += _TAG_HEADER_SIZE + size + _PREV_TAG_SIZE
             tag_type = head[0] & 0x1F
             raw_ts = _timestamp(head)

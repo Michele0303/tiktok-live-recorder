@@ -397,7 +397,11 @@ def test_left_out_video_without_a_keyframe_is_reported_as_a_problem(
 
     report, _ = stitch(tmp_path, *earlier, first, keyless)
 
-    assert report.problems == [
+    restart = [
+        "a reconnect went 502.0s back and was joined as a timestamp restart, "
+        "which may have been a long resend"
+    ]
+    assert report.problems == restart * restart_first + [
         "a reconnect was left out although it holds media the others lack"
     ]
 
@@ -712,3 +716,67 @@ def test_header_split_by_the_search_block_is_found(tmp_path, monkeypatch):
 
     assert report.connections == 2
     assert media(parse(out), VIDEO) == list(range(1_000, 3_000, 40))
+
+
+def test_timestamp_restart_is_reported_as_a_problem(tmp_path):
+    # A resend longer than 10 s looks the same and is joined as new media.
+    first = preamble() + frames(60_000, 80_000)
+    second = preamble() + frames(66_500, 90_000)
+
+    report, _ = stitch(tmp_path, first, second)
+
+    assert report.restarts == 1
+    assert report.problems == [
+        "a reconnect went 13.5s back and was joined as a timestamp restart, "
+        "which may have been a long resend"
+    ]
+
+
+def test_timestamps_going_back_inside_a_connection_are_reported_as_a_problem(
+    tmp_path,
+):
+    # The cut at 38 s would drop everything after it, the second stretch too.
+    first = preamble() + frames(10_000, 40_000) + frames(15_000, 40_000)
+    second = preamble() + frames(38_000, 45_000)
+
+    report, _ = stitch(tmp_path, first, second)
+    alone, _ = stitch(tmp_path, first)
+
+    assert "timestamps went back inside a stream connection" in report.problems
+    assert alone.problems == []
+
+
+def test_left_out_reconnect_that_fills_a_hole_is_reported_as_a_problem(tmp_path):
+    first = preamble() + frames(1_000, 2_000) + frames(4_000, 5_000)
+    filler = preamble() + frames(2_000, 4_000)
+    resend = preamble() + frames(1_000, 2_000) + frames(4_000, 4_520)
+
+    filled, _ = stitch(tmp_path, first, filler)
+    resent, _ = stitch(tmp_path, first, resend)
+
+    assert filled.problems == [
+        "a reconnect was left out although it holds media the others lack"
+    ]
+    assert resent.problems == []
+
+
+def test_whole_tag_rejected_before_a_reconnect_is_reported_as_a_problem(tmp_path):
+    bad = bytearray(video(3_000, key=True))
+    bad[-1] ^= 1  # wrong PreviousTagSize
+    first = preamble() + frames(1_000, 3_000) + bad
+    second = preamble() + frames(2_000, 5_000)
+
+    report, _ = stitch(tmp_path, first, second)
+
+    assert report.problems == [f"{len(bad)} bytes of unreadable data were skipped"]
+
+
+def test_recording_that_got_shorter_after_planning_is_an_error(tmp_path):
+    src = tmp_path / "TK_user_flv.mp4"
+    data = preamble() + frames(1_000, 3_000) + preamble() + frames(2_000, 5_000)
+    src.write_bytes(data)
+    plan = plan_flv_stitch(src)
+    src.write_bytes(data[: len(data) // 2])
+
+    with pytest.raises(OSError):
+        write_flv_stitch(src, plan, io.BytesIO())

@@ -38,6 +38,12 @@ class _PipeWriter:
         except OSError as e:
             raise _PipeClosed from e
 
+    def flush(self):
+        try:
+            self._pipe.flush()
+        except OSError as e:
+            raise _PipeClosed from e
+
 
 class VideoManagement:
     @staticmethod
@@ -168,6 +174,14 @@ class VideoManagement:
         else:
             output_file = str(Path(file).with_suffix(".mp4"))
 
+        if Path(output_file) == Path(file):
+            # FFmpeg would write the MP4 over the recording while reading it.
+            logger.error(
+                f"Recording file {file} already has the name of its MP4, so it "
+                "was left as it is."
+            )
+            return
+
         stitch, problem = VideoManagement._plan_stitch(file)
 
         try:
@@ -259,7 +273,9 @@ class VideoManagement:
         reader.start()
         stopped_reading = False
         try:
-            write_flv_stitch(file, stitch, _PipeWriter(process.stdin))
+            writer = _PipeWriter(process.stdin)
+            write_flv_stitch(file, stitch, writer)
+            writer.flush()
         except _PipeClosed:
             stopped_reading = True
         except OSError as e:
