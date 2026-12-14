@@ -9,7 +9,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from utils import mp4_dimensions  # noqa: E402
-from utils.mp4_dimensions import fix_mp4_dimensions, sps_picture_size  # noqa: E402
+from utils.mp4_dimensions import (  # noqa: E402
+    FlvVideoConfigs,
+    add_sample_entries,
+    fix_mp4_dimensions,
+    sps_picture_size,
+)
 from utils.video_management import VideoManagement  # noqa: E402
 
 # SPS NAL units from TikTok streams and from libx264 in various modes.
@@ -406,6 +411,245 @@ def test_conversion_reports_a_failed_size_fix(monkeypatch, tmp_path, caplog):
     assert not source.exists()
 
 
+def flv_tag(kind, body):
+    head = bytes([kind]) + len(body).to_bytes(3, "big") + bytes(7)
+    return head + body + (11 + len(body)).to_bytes(4, "big")
+
+
+def flv_config(record):
+    return flv_tag(9, b"\x17\x00\x00\x00\x00" + record)
+
+
+def flv_frame(size, keyframe=False):
+    return flv_tag(9, bytes([0x17 if keyframe else 0x27, 1, 0, 0, 0]) + bytes(size))
+
+
+FLV_HEADER = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+
+
+def avcc_record(sps_hex):
+    return avc_entry(sps_hex, 0, 0)[8 + 78 + 8 :]
+
+
+def sampled_mp4(sizes, chunks, *entries, uniform=0):
+    """An MP4 whose video track has these sample sizes and (samples per chunk)."""
+    ftyp = box(b"ftyp", b"isom", bytes(4), b"isomavc1")
+    mdat = box(b"mdat", bytes(sum(sizes)))
+    offsets, offset, sample = [], len(ftyp) + 8, 0
+    for samples in chunks:
+        offsets.append(offset)
+        offset += sum(sizes[sample : sample + samples])
+        sample += samples
+    stbl = box(
+        b"stbl",
+        box(b"stsd", bytes(4), struct.pack(">I", len(entries)), *entries),
+        box(b"stts", bytes(8)),
+        box(b"stsz", struct.pack(f">III{len(sizes)}I", 0, uniform, len(sizes), *sizes)),
+        box(
+            b"stsc",
+            struct.pack(">II", 0, len(chunks)),
+            *(struct.pack(">III", n + 1, c, 1) for n, c in enumerate(chunks)),
+        ),
+        box(b"stco", struct.pack(f">II{len(offsets)}I", 0, len(offsets), *offsets)),
+    )
+    video = box(b"trak", tkhd(640, 1280), box(b"mdia", box(b"minf", stbl)))
+    moov = box(b"moov", box(b"mvhd", bytes(100)), video, track(audio_entry()))
+    return ftyp + mdat + moov
+
+
+def chunk_table(path):
+    """(file offset, samples, entry number) of each chunk of the video track."""
+    _, moov = mp4_dimensions._read_moov(path)
+    video = next(iter(mp4_dimensions._tracks(moov)))
+    _, stsc, _, _, chunks = mp4_dimensions._sample_tables(moov, video)
+    (rows,) = struct.unpack(">I", moov[stsc + 4 : stsc + 8])
+    table = [struct.unpack_from(">III", moov, stsc + 8 + 12 * r) for r in range(rows)]
+    numbers = []
+    for row, (first, _, number) in enumerate(table):
+        last = table[row + 1][0] - 1 if row + 1 < rows else len(chunks)
+        numbers += [number] * (last - first + 1)
+    return [(offset, samples, n) for (offset, samples), n in zip(chunks, numbers)]
+
+
+def two_configs(sizes, change_at):
+    configs = FlvVideoConfigs()
+    tags = [flv_config(avcc_record(SPS_640x1280))]
+    for number, size in enumerate(sizes):
+        if number == change_at:
+            tags.append(flv_config(avcc_record(SPS_720x1280)))
+        tags.append(flv_frame(size))
+    for tag in tags:
+        configs.add(tag[:11], tag[11:-4])
+    return configs
+
+
+def test_flv_video_configs_records_where_each_config_starts(tmp_path):
+    first, second = avcc_record(SPS_640x1280), avcc_record(SPS_720x1280)
+    recording = tmp_path / "recording.flv"
+    recording.write_bytes(
+        FLV_HEADER
+        + flv_tag(18, b"\x02\x00\x0aonMetaData")
+        + flv_config(first)
+        + flv_tag(8, b"\xaf\x01" + bytes(7))
+        + flv_frame(10, keyframe=True)
+        + flv_frame(20)
+        + flv_config(first)  # repeated, as each reconnect does
+        + flv_frame(0)  # empty frames make no sample
+        + flv_frame(30)
+        + flv_config(second)
+        + flv_config(first)  # replaced before any frame used it
+        + flv_config(second)
+        + flv_frame(40, keyframe=True)
+        + flv_tag(9, b"\x17\x02\x00\x00\x00")  # end of sequence
+        + flv_frame(50)[:-9]  # the file ends inside this tag
+    )
+
+    configs = FlvVideoConfigs.of_file(recording)
+
+    assert configs.records == [first, second]
+    # FFmpeg makes a sample of what there is of the last frame.
+    assert list(configs.sizes) == [10, 20, 30, 40, 45]
+    assert configs.changes == [(0, 0), (3, 1)]
+
+
+def test_flv_video_configs_of_a_file_that_is_not_flv_are_empty(tmp_path):
+    recording = tmp_path / "recording.ts"
+    recording.write_bytes(b"G" + bytes(187))
+
+    assert FlvVideoConfigs.of_file(recording).changes == []
+
+
+def test_adds_the_sample_entry_ffmpeg_left_out(tmp_path):
+    sizes = [10, 20, 30, 40, 50]
+    path = tmp_path / "video.mp4"
+    original = sampled_mp4(sizes, [3, 2], avc_entry(SPS_640x1280, 640, 1280))
+    path.write_bytes(original)
+    start = chunk_table(path)[0][0]
+
+    # The first two frames skipped, as FFmpeg does with frames before a keyframe.
+    configs = two_configs([7, 9, *sizes], change_at=4)
+    assert add_sample_entries(path, configs) is True
+
+    # The chunk that holds the change is split there.
+    assert chunk_table(path) == [(start, 2, 1), (start + 30, 1, 2), (start + 60, 2, 2)]
+    _, moov = mp4_dimensions._read_moov(path)
+    video = next(iter(mp4_dimensions._tracks(moov)))
+    records = [
+        moov[entry + 78 + 8 : end]
+        for _, entry, end in mp4_dimensions._sample_entries(moov, *video)
+    ]
+    assert records == [avcc_record(SPS_640x1280), avcc_record(SPS_720x1280)]
+    # The media and every other box are as they were; the old moov is free space.
+    data = path.read_bytes()
+    old_moov = original.index(b"moov") - 4
+    assert data[:old_moov] == original[:old_moov]
+    assert data[old_moov + 4 : old_moov + 8] == b"free"
+    assert data[old_moov + 8 : len(original)] == original[old_moov + 8 :]
+    assert struct.unpack(">I", data[len(original) :][:4])[0] == len(data) - len(
+        original
+    )
+
+    assert fix_mp4_dimensions(path) == 1
+    assert entry_sizes(path) == [(640, 1280), (720, 1280)]
+    assert display_sizes(path)[0] == (720, 1280)
+
+
+def test_points_frames_back_at_an_entry_when_a_config_returns(tmp_path):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(sampled_mp4([10, 20, 30], [3], avc_entry(SPS_640x1280, 640, 1280)))
+    configs = two_configs([10, 20, 30], change_at=1)
+    back = flv_config(avcc_record(SPS_640x1280))
+    configs.sizes.pop()
+    configs.add(back[:11], back[11:-4])
+    last = flv_frame(30)
+    configs.add(last[:11], last[11:-4])
+
+    assert add_sample_entries(path, configs) is True
+
+    assert [number for _, _, number in chunk_table(path)] == [1, 2, 1]
+    assert len(entry_sizes(path)) == 2
+
+
+@pytest.mark.parametrize(
+    ("mp4_sizes", "kwargs"),
+    [
+        ([10, 20, 31], {}),  # not the frames of the recording
+        ([10, 20, 30, 40], {}),  # more samples than the recording has frames
+        ([10, 20, 30], {"uniform": 10}),
+    ],
+)
+def test_leaves_a_file_whose_samples_it_cannot_match(tmp_path, mp4_sizes, kwargs):
+    path = tmp_path / "video.mp4"
+    entry = avc_entry(SPS_640x1280, 640, 1280)
+    original = sampled_mp4(mp4_sizes, [len(mp4_sizes)], entry, **kwargs)
+    path.write_bytes(original)
+
+    assert add_sample_entries(path, two_configs([10, 20, 30], change_at=1)) is False
+    assert path.read_bytes() == original
+
+
+def test_leaves_a_file_whose_entry_is_not_the_first_config(tmp_path):
+    path = tmp_path / "video.mp4"
+    original = sampled_mp4([10, 20], [2], avc_entry(SPS_544x988, 544, 988))
+    path.write_bytes(original)
+
+    assert add_sample_entries(path, two_configs([10, 20], change_at=1)) is False
+    assert path.read_bytes() == original
+
+
+def test_leaves_a_file_that_ends_with_an_open_ended_box(tmp_path):
+    path = tmp_path / "video.mp4"
+    mp4_bytes = sampled_mp4([10, 20], [2], avc_entry(SPS_640x1280, 640, 1280))
+    original = mp4_bytes + struct.pack(">I4s", 0, b"free") + bytes(8)
+    path.write_bytes(original)
+
+    assert add_sample_entries(path, two_configs([10, 20], change_at=1)) is False
+    assert path.read_bytes() == original
+
+
+def test_leaves_files_that_need_no_entry(tmp_path):
+    path = tmp_path / "video.mp4"
+    entries = avc_entry(SPS_640x1280, 640, 1280), avc_entry(SPS_720x1280, 640, 1280)
+    for content, configs in [
+        # FFmpeg wrote both entries itself.
+        (sampled_mp4([10, 20], [2], *entries), two_configs([10, 20], change_at=1)),
+        # The change is in frames FFmpeg dropped.
+        (sampled_mp4([20], [1], entries[1]), two_configs([10, 20], change_at=1)),
+        (sampled_mp4([10], [1], entries[0]), two_configs([10], change_at=5)),
+    ]:
+        path.write_bytes(content)
+
+        assert add_sample_entries(path, configs) is True
+        assert path.read_bytes() == content
+
+
+def test_conversion_keeps_the_recording_when_an_entry_is_missing(
+    monkeypatch, tmp_path, caplog
+):
+    source = tmp_path / "TK_creator_2026.08.12_12-00-00_flv.mp4"
+    source.write_bytes(b"flv")
+
+    class FakeConversionGraph:
+        def output(self, output_file, **kwargs):
+            Path(output_file).write_bytes(b"mp4")
+            return self
+
+        def run(self, **kwargs):
+            return b"", b""
+
+    monkeypatch.setattr(
+        "utils.video_management.ffmpeg.input", lambda file: FakeConversionGraph()
+    )
+    monkeypatch.setattr(
+        "utils.video_management.add_sample_entries", lambda path, configs: False
+    )
+
+    VideoManagement.convert_to_mp4(str(source))
+
+    assert source.exists()
+    assert "holds only the first format" in caplog.text
+
+
 def _flv_tags(data):
     """Splits an FLV into (type, timestamp, header and body) tuples."""
     tags, pos = [], 13
@@ -479,8 +723,6 @@ def test_converted_resolution_change_labels_each_entry_with_its_size(
 
     output = VideoManagement.convert_to_mp4(str(recording))
 
-    if len(labelled_by_ffmpeg) == 1:
-        pytest.skip("this FFmpeg writes one sample entry per stream")
     if labelled_by_ffmpeg == [(96, 64), (64, 48)]:
         pytest.skip("this FFmpeg labels each entry with its own size")
     assert labelled_by_ffmpeg == [(96, 64), (96, 64)]
@@ -504,3 +746,10 @@ def test_converted_resolution_change_labels_each_entry_with_its_size(
         text=True,
     )
     assert probe.stdout.strip() == "N/A"
+    # FFmpeg before 8.0 loses the second configuration; its frames decode again.
+    decode = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", output, "-map", "0:v", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    assert decode.stderr == ""

@@ -10,7 +10,11 @@ import ffmpeg
 
 from utils.flv_stitcher import plan_flv_stitch, write_flv_stitch
 from utils.logger_manager import logger
-from utils.mp4_dimensions import fix_mp4_dimensions
+from utils.mp4_dimensions import (
+    FlvVideoConfigs,
+    add_sample_entries,
+    fix_mp4_dimensions,
+)
 
 # FFmpeg messages printed when an FLV recording has broken timestamps or tags. The
 # MP4 then stutters or jumps. A conversion that silently loses content is caught by
@@ -30,10 +34,14 @@ class _PipeClosed(Exception):
 class _PipeWriter:
     """FFmpeg's stdin. A failed write means FFmpeg stopped reading."""
 
-    def __init__(self, pipe):
+    def __init__(self, pipe, configs):
         self._pipe = pipe
+        self._configs = configs
 
     def write(self, data):
+        # The stitcher writes one whole tag at a time.
+        tag = memoryview(data)
+        self._configs.add(tag[:11], tag[11:-4])
         try:
             self._pipe.write(data)
         except OSError as e:
@@ -198,9 +206,11 @@ class VideoManagement:
                 output_args["c:a"] = "copy"
 
             cmd = ffmpeg_path or "ffmpeg"
+            configs = None
             if stitch and stitch.parts > 1:
+                configs = FlvVideoConfigs()
                 stderr = VideoManagement._convert_stitched(
-                    file, stitch, output_file, output_args, cmd
+                    file, stitch, output_file, output_args, cmd, configs
                 )
             else:
                 _, stderr = (
@@ -215,14 +225,25 @@ class VideoManagement:
             )
             return
 
-        # Apple players decode past a resolution change only when each sample
-        # entry carries its own size.
+        # FFmpeg before 8.0 keeps only the first video configuration, and Apple
+        # players decode past a resolution change only when each sample entry
+        # carries its own size.
+        has_all_entries = bool(bitrate)
         try:
+            if not bitrate:
+                if configs is None:
+                    configs = FlvVideoConfigs.of_file(file)
+                has_all_entries = add_sample_entries(output_file, configs)
             fix_mp4_dimensions(output_file)
         except OSError as e:
             logger.error(
                 f"Cannot correct the picture sizes in {output_file}: {e}. "
                 "Apple players may stop where the resolution changes."
+            )
+        if not has_all_entries and not problem:
+            problem = (
+                "its video changes format mid-stream and the MP4 holds only the "
+                "first format (FFmpeg 8.0 or newer keeps them all)"
             )
 
         if stitch and not problem:
@@ -271,8 +292,9 @@ class VideoManagement:
         return stitch, "; ".join(report.problems)
 
     @staticmethod
-    def _convert_stitched(file, stitch, output_file, output_args, cmd):
+    def _convert_stitched(file, stitch, output_file, output_args, cmd, configs):
         """Pipes the stitched recording into FFmpeg. Returns FFmpeg's stderr."""
+        # `configs` collects the video configurations of the frames it pipes.
         process = (
             ffmpeg.input("pipe:", format="flv")
             .output(output_file, **output_args)
@@ -284,7 +306,7 @@ class VideoManagement:
         reader.start()
         stopped_reading = False
         try:
-            writer = _PipeWriter(process.stdin)
+            writer = _PipeWriter(process.stdin, configs)
             write_flv_stitch(file, stitch, writer)
             writer.flush()
         except _PipeClosed:

@@ -1,4 +1,4 @@
-"""Corrects the picture size stored with each H.264 codec configuration of an MP4."""
+"""Gives each H.264 codec configuration of an MP4 its sample entry and picture size."""
 
 # A live stream can change resolution mid-stream, which gives its MP4 one sample
 # entry per codec configuration. FFmpeg labels every entry with a single size, and
@@ -8,10 +8,24 @@
 # then report that size as the track's natural size, and still play every frame in
 # a box sized to the first entry.
 
+# FFmpeg before 8.0 writes a single sample entry and drops the configurations that
+# follow the first, so the frames after a change decode as garbage in every player.
+# The frames themselves are copied whole. The FLV still holds the configurations, so
+# the entries are added from it: the track's chunks are split where the
+# configuration changes and each chunk is pointed at its entry.
+
 import os
 import struct
+from array import array
 
 _AVC_ENTRIES = (b"avc1", b"avc3")
+_CONTAINERS = (b"moov", b"trak", b"mdia", b"minf", b"stbl")
+_FLV_HEADER_SIZE = 13  # 9-byte header and the first PreviousTagSize
+_FLV_TAG_HEADER_SIZE = 11
+_FLV_VIDEO = 9
+_FLV_AVC = 7
+# Bytes of an FLV video tag's body before the H.264 payload.
+_FLV_AVC_PREFIX = 5
 # Profiles whose SPS carries chroma format, bit depths and scaling matrices.
 _HIGH_PROFILES = {44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244}
 _BOX_HEADER = 8
@@ -58,6 +72,286 @@ def fix_mp4_dimensions(path):
                 file.seek(moov_offset + offset)
                 file.write(data)
     return entries_fixed
+
+
+class FlvVideoConfigs:
+    """Which H.264 configuration each video frame of an FLV stream uses."""
+
+    def __init__(self):
+        self.records = []  # distinct avcC records, in order of first appearance
+        self.sizes = array("I")  # payload size of each frame
+        self.changes = []  # (frame number, record number) where a record starts
+
+    def add(self, head, body):
+        """Takes a tag's header and its body, which only a setup tag needs whole."""
+        if head[0] & 0x1F != _FLV_VIDEO or len(body) < _FLV_AVC_PREFIX:
+            return
+        if body[0] & 0x0F != _FLV_AVC:
+            return
+        if body[1] == 0:
+            record = bytes(body[_FLV_AVC_PREFIX:])
+            if record not in self.records:
+                self.records.append(record)
+            number = self.records.index(record)
+            if self.changes and self.changes[-1][0] == len(self.sizes):
+                self.changes.pop()
+            if not self.changes or self.changes[-1][1] != number:
+                self.changes.append((len(self.sizes), number))
+        elif body[1] == 1:
+            size = int.from_bytes(head[1:4], "big") - _FLV_AVC_PREFIX
+            if size:
+                self.sizes.append(size)
+
+    @classmethod
+    def of_file(cls, path):
+        """Reads the configurations of the FLV file at `path`."""
+        configs = cls()
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as file:
+            if file.read(4) != b"FLV\x01":
+                return configs
+            pos = _FLV_HEADER_SIZE
+            while True:
+                file.seek(pos)
+                head = file.read(_FLV_TAG_HEADER_SIZE)
+                body_size = int.from_bytes(head[1:4], "big")
+                end = pos + _FLV_TAG_HEADER_SIZE + body_size + 4
+                if len(head) < _FLV_TAG_HEADER_SIZE:
+                    return configs
+                if end > file_size:
+                    # FFmpeg makes a sample of the part of a frame that the file
+                    # ends inside.
+                    body_size = file_size - pos - _FLV_TAG_HEADER_SIZE
+                    head = head[:1] + body_size.to_bytes(3, "big") + head[4:]
+                body = file.read(min(body_size, _FLV_AVC_PREFIX))
+                if head[0] & 0x1F == _FLV_VIDEO and body[1:2] == b"\0":
+                    body += file.read(body_size - len(body))
+                configs.add(head, body)
+                if end > file_size:
+                    return configs
+                pos = end
+
+    def of_samples(self, sizes):
+        """The record number of each sample, given the samples' sizes, or None."""
+        # FFmpeg copies each frame into one sample and may drop the first frames.
+        count = len(sizes)
+        for skipped in range(len(self.sizes) - count + 1):
+            if self.sizes[skipped : skipped + count] == sizes:
+                break
+        else:
+            return None
+        records = []
+        changes = [*self.changes, (len(self.sizes), None)]
+        for (start, number), (end, _) in zip(changes, changes[1:]):
+            start, end = max(start, skipped), min(end, skipped + count)
+            records.extend([number] * (end - start))
+        return records if len(records) == count else None
+
+
+def add_sample_entries(path, configs):
+    """Adds the sample entries an MP4 lacks for the configurations of its FLV."""
+    # Returns False when frames of the MP4 are left without their configuration.
+    if len(configs.changes) < 2:
+        return True
+    moov_offset, moov = _read_moov(path)
+    edits = None if moov is None else _entry_edits(moov, configs)
+    if not edits:
+        return edits is not None
+    if not _ends_with_a_closed_box(path):
+        return False
+    _, content, _ = next(_boxes(moov, 0, len(moov)))
+    new_moov = _box(b"moov", _rebuilt(moov, content, len(moov), edits))
+    with open(path, "r+b") as file:
+        # The new moov goes after the last box and the old one is then retyped as
+        # free space, so the file is whole at every step.
+        end = file.seek(0, os.SEEK_END)
+        try:
+            file.write(new_moov)
+            file.flush()
+            os.fsync(file.fileno())
+        except OSError:
+            file.truncate(end)
+            raise
+        file.seek(moov_offset + 4)
+        file.write(b"free")
+    return True
+
+
+def _entry_edits(moov, configs):
+    """The boxes to replace, by offset: {} when none is needed, None when it failed."""
+    tracks = [
+        (track, entries)
+        for track in _tracks(moov)
+        if (entries := list(_sample_entries(moov, *track)))
+        and entries[0][0] in _AVC_ENTRIES
+    ]
+    if len(tracks) != 1:
+        return None
+    track, entries = tracks[0]
+    if len(entries) > 1:
+        return {}
+    tables = _sample_tables(moov, track)
+    if tables is None:
+        return None
+    stsd, stsc, offsets_box, sizes, chunks = tables
+    records = configs.of_samples(sizes)
+    if records is None:
+        return None
+    used = list(dict.fromkeys(records))
+    if len(used) < 2:
+        return {}
+    kind, entry, entry_end = entries[0]
+    children = entry + _ENTRY_CHILDREN_OFFSET
+    avcc = next(_children(moov, children, entry_end, (b"avcC",)), None)
+    if (
+        avcc is None
+        or not _has_plain_header(moov, *avcc)
+        or moov[avcc[0] : avcc[1]] != configs.records[used[0]]
+    ):
+        return None
+
+    new_entries = [
+        _box(
+            kind,
+            moov[entry:children]
+            + _rebuilt(
+                moov,
+                children,
+                entry_end,
+                {avcc[0] - _BOX_HEADER: _box(b"avcC", configs.records[number])},
+            ),
+        )
+        for number in used
+    ]
+    # A chunk has one sample entry, so it is split where the record changes.
+    new_chunks = []  # (file offset, samples, entry number)
+    sample = 0
+    for offset, samples in chunks:
+        while samples:
+            run = 1
+            while run < samples and records[sample + run] == records[sample]:
+                run += 1
+            new_chunks.append((offset, run, used.index(records[sample]) + 1))
+            offset += sum(sizes[sample : sample + run])
+            sample += run
+            samples -= run
+    wide = moov[offsets_box - 4 : offsets_box] == b"co64"
+    if not wide and max(offset for offset, _, _ in new_chunks) > 0xFFFFFFFF:
+        return None
+    runs = []  # stsc rows: first chunk, samples per chunk, entry number
+    for number, (_, samples, entry_number) in enumerate(new_chunks, 1):
+        if not runs or runs[-1][1:] != (samples, entry_number):
+            runs.append((number, samples, entry_number))
+    return {
+        stsd - _BOX_HEADER: _box(
+            b"stsd", struct.pack(">II", 0, len(new_entries)), *new_entries
+        ),
+        stsc - _BOX_HEADER: _box(
+            b"stsc",
+            struct.pack(">II", 0, len(runs)),
+            *(struct.pack(">III", *run) for run in runs),
+        ),
+        offsets_box - _BOX_HEADER: _box(
+            b"co64" if wide else b"stco",
+            struct.pack(">II", 0, len(new_chunks)),
+            struct.pack(
+                f">{len(new_chunks)}{'Q' if wide else 'I'}",
+                *(offset for offset, _, _ in new_chunks),
+            ),
+        ),
+    }
+
+
+def _sample_tables(moov, track):
+    """A track's stsd, stsc and chunk offset boxes, sample sizes and chunks, or None."""
+    # The boxes are given by their content offset, the chunks as (offset, samples).
+    stbl = next(_children(moov, *track, (b"mdia", b"minf", b"stbl")), None)
+    if stbl is None:
+        return None
+    found = {
+        kind: content
+        for kind, content, end in _boxes(moov, *stbl)
+        if end - content >= _BOX_HEADER and _has_plain_header(moov, content, end)
+    }
+    offsets_box = found.get(b"stco", found.get(b"co64"))
+    if (
+        not all(kind in found for kind in (b"stsd", b"stsc", b"stsz"))
+        or not offsets_box
+    ):
+        return None
+    try:
+        stsz = found[b"stsz"]
+        uniform, count = struct.unpack(">II", moov[stsz + 4 : stsz + 12])
+        sizes = array(
+            "I", struct.unpack(f">{count}I", moov[stsz + 12 : stsz + 12 + 4 * count])
+        )
+        (chunk_count,) = struct.unpack(">I", moov[offsets_box + 4 : offsets_box + 8])
+        code = "Q" if moov[offsets_box - 4 : offsets_box] == b"co64" else "I"
+        offsets = struct.unpack_from(f">{chunk_count}{code}", moov, offsets_box + 8)
+        stsc = found[b"stsc"]
+        (rows,) = struct.unpack(">I", moov[stsc + 4 : stsc + 8])
+        table = [
+            struct.unpack_from(">III", moov, stsc + 8 + 12 * row) for row in range(rows)
+        ]
+    except struct.error:
+        return None
+    if uniform:
+        return None
+    chunks = []
+    for row, (first, samples, _) in enumerate(table):
+        last = table[row + 1][0] - 1 if row + 1 < rows else chunk_count
+        if not 0 < first <= last <= chunk_count or not samples:
+            return None
+        chunks.extend((offsets[chunk], samples) for chunk in range(first - 1, last))
+    if len(chunks) != chunk_count or sum(n for _, n in chunks) != count:
+        return None
+    return found[b"stsd"], stsc, offsets_box, sizes, chunks
+
+
+def _box(box_type, *payload):
+    body = b"".join(payload)
+    return struct.pack(">I4s", _BOX_HEADER + len(body), box_type) + body
+
+
+def _rebuilt(data, start, end, edits):
+    """The bytes between start and end, the boxes at an offset in `edits` replaced."""
+    out = []
+    pos = start
+    for box_type, content, box_end in _boxes(data, start, end):
+        if pos in edits:
+            out.append(edits[pos])
+        elif box_type in _CONTAINERS and any(content <= at < box_end for at in edits):
+            out.append(_box(box_type, _rebuilt(data, content, box_end, edits)))
+        else:
+            out.append(data[pos:box_end])
+        pos = box_end
+    out.append(data[pos:end])
+    return b"".join(out)
+
+
+def _has_plain_header(data, content, end):
+    """Whether the box with this content has an 8-byte header that gives its size."""
+    header = data[content - _BOX_HEADER : content - 4]
+    return struct.unpack(">I", header)[0] == end - content + _BOX_HEADER
+
+
+def _ends_with_a_closed_box(path):
+    """Whether the file's boxes end at its end, none of them open-ended."""
+    file_size = os.path.getsize(path)
+    offset = 0
+    with open(path, "rb") as file:
+        while offset < file_size:
+            file.seek(offset)
+            header = file.read(16)
+            if len(header) < _BOX_HEADER:
+                return False
+            size = struct.unpack(">I", header[:4])[0]
+            if size == 1 and len(header) == 16:
+                size = struct.unpack(">Q", header[8:])[0]
+            if size < _BOX_HEADER:
+                return False
+            offset += size
+    return offset == file_size
 
 
 def _scaled_display_size(moov, start, end, old, new):
