@@ -81,6 +81,7 @@ class FlvVideoConfigs:
     """Which H.264 configuration each video frame of an FLV stream uses."""
 
     def __init__(self):
+        """Starts with no frames and no configurations."""
         self.records = []  # distinct avcC records, in order of first appearance
         self.sizes = array("I")  # payload size of each frame
         self.changes = []  # (frame number, record number) where a record starts
