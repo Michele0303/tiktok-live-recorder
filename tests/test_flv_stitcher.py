@@ -139,6 +139,74 @@ def test_reconnect_cuts_the_earlier_copy_of_resent_frames(tmp_path):
     assert report == StitchReport(connections=2, resent_ms=965, duration=3.965)
 
 
+@pytest.mark.parametrize(
+    "sent_again",
+    [b"", meta(), meta() + audio_config() + video_config()],
+    ids=["nothing", "metadata", "metadata and setup"],
+)
+def test_resend_inside_a_connection_is_joined_like_a_reconnect(tmp_path, sent_again):
+    # The server starts the stream again from a keyframe without closing the
+    # connection, so no FLV header marks the place.
+    recording = preamble() + frames(1_000, 3_000) + sent_again + frames(2_000, 5_000)
+
+    report, out = stitch(tmp_path, recording)
+
+    assert out == preamble() + frames(1_000, 2_000) + frames(2_000, 5_000)
+    assert report == StitchReport(connections=2, resent_ms=965, duration=3.965)
+
+
+def test_new_encode_sent_inside_a_connection_keeps_its_setup_and_frames(tmp_path):
+    recording = (
+        preamble(b"old")
+        + frames(1_000, 3_000)
+        + video_config(b"new")
+        + frames(2_000, 5_000, payload=b"-new")
+    )
+
+    _, out = stitch(tmp_path, recording)
+
+    tags = parse(out)
+    new_config = tags.index((VIDEO, 1_965, b"\x17\x00\x00\x00\x00new"))
+    assert tags[new_config + 1] == (VIDEO, 2_000, b"\x17\x01\x00\x00\x00v2000-new")
+    assert media(tags, VIDEO) == list(range(1_000, 5_000, 40))
+
+
+def test_setup_sent_again_is_kept_when_audio_comes_before_the_keyframe(tmp_path):
+    recording = (
+        preamble(b"old")
+        + frames(1_000, 5_000)
+        + video_config(b"new")
+        + audio(2_965)
+        + audio(2_985)
+        + frames(3_000, 7_000, payload=b"-new")
+    )
+
+    report, out = stitch(tmp_path, recording)
+
+    tags = parse(out)
+    new_config = tags.index((VIDEO, 2_960, b"\x17\x00\x00\x00\x00new"))
+    first_new = tags.index((VIDEO, 3_000, b"\x17\x01\x00\x00\x00v3000-new"))
+    assert new_config < first_new
+    assert media(tags, VIDEO) == list(range(1_000, 7_000, 40))
+    assert media(tags, AUDIO) == sorted(set(media(tags, AUDIO)))
+    assert report.problems == []
+
+
+def test_frame_that_is_no_keyframe_does_not_start_a_resend(tmp_path):
+    # Nothing can be decoded from it, so the earlier copy must stay.
+    recording = (
+        preamble()
+        + frames(1_000, 3_000)
+        + video(2_000)
+        + audio(2_005)
+        + frames(2_040, 5_000)
+    )
+
+    report, _ = stitch(tmp_path, recording)
+
+    assert report.connections == 1
+
+
 def test_resent_frames_come_from_the_new_connection(tmp_path):
     first = preamble() + frames(1_000, 3_000)
     second = preamble() + frames(2_000, 5_000, payload=b"-resent")
