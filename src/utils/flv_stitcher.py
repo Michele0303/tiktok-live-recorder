@@ -6,6 +6,7 @@ _AUDIO, _VIDEO, _SCRIPT = 8, 9, 18
 _TAG_HEADER_SIZE = 11
 _PREV_TAG_SIZE = 4
 _FLV_HEADER_SIZE = 13  # 9-byte header and the first PreviousTagSize
+_VIDEO_SETUPS = (b"\x17\x00", b"\x1c\x00")  # H.264 and H.265
 _ON_METADATA = b"\x02\x00\x0aonMetaData"  # AMF0 string "onMetaData"
 # A connection that starts further back than this behind what the stream
 # already holds restarted its timestamps. A reconnect resends a few seconds.
@@ -51,7 +52,7 @@ class _Connection:
     skip: set = field(default_factory=set)  # tracks earlier connections cover
     spans: dict = field(default_factory=dict)  # track -> [start, end) without holes
     rewound: bool = False  # timestamps went back inside the connection
-    video_setups: set = field(default_factory=set)  # bodies of H.264 setup tags
+    video_setups: set = field(default_factory=set)  # bodies of video setup tags
 
 
 @dataclass
@@ -62,7 +63,8 @@ class FlvStitch:
     connections: list  # the connections that hold frames
     parts: int  # FLV streams in the file, with or without frames
     report: StitchReport
-    video_setups: int = 0  # different H.264 setup tags in the recording
+    video_setups: int = 0  # different video setup tags in the recording
+    video_codecs: frozenset = frozenset()  # FLV codec ids of those tags
 
 
 def plan_flv_stitch(src) -> FlvStitch | None:
@@ -91,6 +93,12 @@ def plan_flv_stitch(src) -> FlvStitch | None:
         report.problems.append(
             "a stream connection was left out although it holds frames stamped 0"
         )
+    setups = frozenset().union(*(c.video_setups for c in connections))
+    codecs = frozenset(setup[0] & 0x0F for setup in setups)
+    if len(codecs) > 1:
+        report.problems.append(
+            "its video changes codec mid-stream and the MP4 holds only the first one"
+        )
     if report.connections > 1 and any(c.rewound for c in connections):
         # A cut drops everything from its timestamp on, so after timestamps
         # went back it also drops frames that nothing else holds.
@@ -100,7 +108,8 @@ def plan_flv_stitch(src) -> FlvStitch | None:
         [c for c in connections if c.first],
         len(connections),
         report,
-        len(set().union(*(c.video_setups for c in connections))),
+        len(setups),
+        codecs,
     )
 
 
@@ -177,8 +186,8 @@ def _index(file, file_size):
 
         file.seek(pos + _TAG_HEADER_SIZE)
         start = file.read(min(size, 2))
-        if tag_type == _VIDEO and start == b"\x17\x00":
-            connection.video_setups.add(file.read(size - 2))
+        if tag_type == _VIDEO and start in _VIDEO_SETUPS:
+            connection.video_setups.add(start + file.read(size - 2))
         ts = _timestamp(head)
         if not _is_media(tag_type, start):
             if setup_start is None:

@@ -880,3 +880,17 @@ def test_cut_back_to_a_resend_with_a_hole_is_reported_as_a_problem(tmp_path):
         "a connection was cut back to a reconnect that lacks its media"
     ]
     assert kept.problems == []
+
+
+def test_codec_change_is_reported_as_a_problem(tmp_path):
+    src = tmp_path / "TK_user_flv.mp4"
+    hevc_config = tag(VIDEO, 2_000, b"\x1c\x00\x00\x00\x00hvcC")
+    hevc_frame = tag(VIDEO, 2_000, b"\x1c\x01\x00\x00\x00v2000")
+    src.write_bytes(preamble() + frames(1_000, 2_000) + hevc_config + hevc_frame)
+
+    plan = plan_flv_stitch(src)
+
+    assert plan.video_codecs == {7, 12}
+    assert plan.report.problems == [
+        "its video changes codec mid-stream and the MP4 holds only the first one"
+    ]

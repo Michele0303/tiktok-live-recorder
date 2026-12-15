@@ -13,7 +13,9 @@ from utils import mp4_dimensions  # noqa: E402
 from utils.mp4_dimensions import (  # noqa: E402
     FlvVideoConfigs,
     add_sample_entries,
+    enhanced_hevc_tag,
     fix_mp4_dimensions,
+    hevc_sps_picture_size,
     sps_picture_size,
 )
 from utils.video_management import VideoManagement, _PipeWriter  # noqa: E402
@@ -557,6 +559,120 @@ def test_pipe_writer_puts_parameter_sets_in_band_and_counts_them():
     assert list(configs.sizes) == [10 + added, 20]
 
 
+def hvcc_record(*units):
+    """An hvcC record that holds each (NAL type, NAL unit) in an array of its own."""
+    arrays = b"".join(
+        bytes([0x80 | kind]) + struct.pack(">HH", 1, len(unit)) + unit
+        for kind, unit in units
+    )
+    return b"\x01" + bytes(20) + b"\x03" + bytes([len(units)]) + arrays
+
+
+@pytest.mark.parametrize(
+    ("sps", "size"),
+    [
+        # From libx265; 544x988 is cropped from a coded height of 992.
+        (
+            "42010101600000030090000003000003005da005a20050165959a4932bc05a02"
+            "0000030002000003003210",
+            (720, 1280),
+        ),
+        (
+            "42010101600000030090000003000003005aa0044200f87de5959a4932bc05a0"
+            "2000000300200000030321",
+            (544, 988),
+        ),
+        # 4:2:2, whose height is cropped in single rows.
+        (
+            "4201010408000003009d0800000300003fb005020169365959a4932bc05a0200"
+            "00030002000003003210",
+            (640, 360),
+        ),
+        # 4:4:4.
+        (
+            "4201010408000003009e0800000300001e90069024e79f2cacd24995e02d0100"
+            "00030001000003001908",
+            (98, 66),
+        ),
+        # Three temporal sub-layers.
+        (
+            "42010401600000030090000003000003003f0000a005020169659594aca56592"
+            "4caf016808000003000800000300c840",
+            (640, 360),
+        ),
+    ],
+)
+def test_hevc_sps_picture_size(sps, size):
+    assert hevc_sps_picture_size(bytes.fromhex(sps)) == size
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b"",
+        hvcc_record((32, b"vps")),  # no SPS
+        hvcc_record((33, b"\x42\x01\x01")),  # an SPS too short to read
+        hvcc_record((32, b"vps"), (33, b"sps!"))[:-2],  # cut off
+    ],
+)
+def test_hevc_entry_with_an_unreadable_config_is_left_as_it_is(tmp_path, record):
+    path = tmp_path / "a.mp4"
+    visual = bytes(24) + struct.pack(">HH", 640, 360) + bytes(50)
+    content = mp4(track(box(b"hvc1", visual, box(b"hvcC", record))))
+    path.write_bytes(content)
+
+    assert fix_mp4_dimensions(path) == 0
+    assert path.read_bytes() == content
+
+
+def test_hevc_keyframes_get_the_parameter_sets_of_their_config():
+    configs = FlvVideoConfigs()
+    record = hvcc_record((32, b"vps"), (33, b"sps!"), (34, b"pp"))
+    config = flv_tag(9, b"\x1c\x00\x00\x00\x00" + record)
+    configs.add(config[:11], config[11:-4])
+    keyframe = flv_tag(9, b"\x1c\x01\x00\x00\x07frame")
+
+    assert configs.with_parameter_sets(keyframe) == flv_tag(
+        9,
+        b"\x1c\x01\x00\x00\x07"
+        b"\x00\x00\x00\x03vps\x00\x00\x00\x04sps!\x00\x00\x00\x02ppframe",
+    )
+    # An H.264 keyframe has no use for H.265 parameter sets.
+    other = flv_frame(10, keyframe=True)
+    assert configs.with_parameter_sets(other) == other
+
+
+def test_hvcc_records_match_when_only_their_array_flags_differ():
+    record = hvcc_record((32, b"vps"), (33, b"sps!"), (34, b"pp"))
+    rewritten = bytearray(record)
+    rewritten[23] &= 0x7F  # array_completeness of the first array
+    other = hvcc_record((32, b"vps"), (33, b"sps?"), (34, b"pp"))
+
+    assert mp4_dimensions._same_config(bytes(rewritten), record, 12)
+    assert not mp4_dimensions._same_config(other, record, 12)
+    assert not mp4_dimensions._same_config(b"", record, 12)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b"\x1c\x00\x00\x00\x00hvcC", b"\x90hvc1hvcC"),
+        (b"\x1c\x01\x00\x00\x07frame", b"\x91hvc1\x00\x00\x07frame"),
+        (b"\x2c\x01\x00\x00\x00frame", b"\xa1hvc1\x00\x00\x00frame"),
+        (b"\x1c\x02\x00\x00\x00", b"\x92hvc1"),
+        (b"\x17\x01\x00\x00\x00frame", b"\x17\x01\x00\x00\x00frame"),
+        (b"\x91hvc1\x00\x00\x00frame", b"\x91hvc1\x00\x00\x00frame"),
+    ],
+)
+def test_hevc_tags_are_rewritten_for_ffmpeg_before_8(body, expected):
+    assert enhanced_hevc_tag(flv_tag(9, body)) == flv_tag(9, expected)
+
+
+def test_only_video_tags_are_rewritten():
+    for data in (FLV_HEADER, flv_tag(8, b"\x1c\x01\x00\x00\x00audio")):
+        assert enhanced_hevc_tag(data) == data
+
+
 def test_adds_the_sample_entry_ffmpeg_left_out(tmp_path):
     sizes = [10, 20, 30, 40, 50]
     path = tmp_path / "video.mp4"
@@ -797,3 +913,80 @@ def test_converted_resolution_change_labels_each_entry_with_its_size(
         text=True,
     )
     assert decode.stderr == ""
+
+
+def _tiktok_hevc_tags(size, seconds):
+    """An H.265 encode as TikTok sends it: FLV video tags with codec id 12."""
+    annexb = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc=size={size}:rate=25"]
+        + ["-t", str(seconds), "-pix_fmt", "yuv420p", "-c:v", "libx265"]
+        + ["-x265-params", "keyint=25:min-keyint=25:bframes=0:log-level=error"]
+        + ["-f", "hevc", "pipe:1"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    units = [
+        unit.rstrip(b"\0") for unit in annexb.split(b"\0\0\1") if unit.strip(b"\0")
+    ]
+    sets = {u[0] >> 1 & 63: u for u in units if u[0] >> 1 & 63 in (32, 33, 34)}
+    record = bytearray(hvcc_record(*sorted(sets.items())))
+    record[1:13] = sets[33][3:15].replace(b"\0\0\3", b"\0\0")[:12].ljust(12, b"\0")
+    tags = [(0, b"\x1c\x00\x00\x00\x00" + bytes(record))]
+    frames = [u for u in units if u[0] >> 1 & 63 < 32]
+    for number, unit in enumerate(frames):
+        kind = b"\x1c" if unit[0] >> 1 & 63 >= 16 else b"\x2c"
+        body = kind + b"\x01\x00\x00\x00" + struct.pack(">I", len(unit)) + unit
+        tags.append((number * 40, body))
+    return tags
+
+
+def _hevc_recording(path, *encodes):
+    data, start = FLV_HEADER, 0
+    for tags in encodes:
+        for timestamp, body in tags:
+            tag = flv_tag(9, body)
+            data += tag[:4] + (start + timestamp).to_bytes(3, "big") + tag[7:]
+        start += tags[-1][0] + 40
+    path.write_bytes(data)
+
+
+def _ffmpeg_reads_enhanced_flv():
+    if shutil.which("ffmpeg") is None:
+        return False
+    version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True)
+    encoders = subprocess.run(
+        ["ffmpeg", "-v", "error", "-encoders"], capture_output=True, text=True
+    )
+    number = version.stdout.split()[2].lstrip("n").split("-")[0].split(".")[:2]
+    old = all(part.isdigit() for part in number) and [int(n) for n in number] < [6, 1]
+    return "libx265" in encoders.stdout and not old
+
+
+@pytest.mark.skipif(
+    not _ffmpeg_reads_enhanced_flv(), reason="needs FFmpeg 6.1 or newer with libx265"
+)
+@pytest.mark.parametrize("sizes", [["96x64"], ["96x64", "128x96", "96x64"]])
+def test_converts_the_hevc_tiktok_sends(tmp_path, sizes):
+    recording = tmp_path / "TK_creator_2026.08.12_12-00-00_flv.mp4"
+    encodes = [_tiktok_hevc_tags(size, 2) for size in sizes]
+    _hevc_recording(recording, *encodes)
+
+    output = VideoManagement.convert_to_mp4(str(recording))
+
+    assert not recording.exists()
+    decode = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", output, "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    assert decode.returncode == 0 and decode.stderr == ""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-show_entries"]
+        + ["stream=codec_tag_string,nb_read_frames", "-of", "csv=p=0", output],
+        capture_output=True,
+        text=True,
+    )
+    assert probe.stdout.strip() == f"hvc1,{50 * len(sizes)}"
+    assert entry_sizes(output) == [
+        tuple(map(int, size.split("x"))) for size in dict.fromkeys(sizes)
+    ]

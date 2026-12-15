@@ -1,8 +1,9 @@
-"""Gives each H.264 codec configuration of an MP4 its sample entry and picture size."""
+"""Gives each video configuration of an MP4 its sample entry and picture size."""
 
 # A live stream can change resolution mid-stream, which gives its MP4 one sample
 # entry per codec configuration. FFmpeg labels every entry with a single size, and
-# Apple's decoder stops at an entry whose label disagrees with its SPS. FFmpeg's
+# Apple's decoder stops at an H.264 entry whose label disagrees with its SPS, and
+# crops or pads the picture of an H.265 one. FFmpeg's
 # demuxer derives the aspect ratio from the track's display size and its last
 # entry's size, so the display size is scaled along with that entry. Apple players
 # then report that size as the track's natural size, and still play every frame in
@@ -22,13 +23,16 @@ import os
 import struct
 from array import array
 
-_AVC_ENTRIES = (b"avc1", b"avc3")
+# The box that holds the codec configuration of each kind of sample entry.
+_CONFIG_BOXES = {b"avc1": b"avcC", b"avc3": b"avcC", b"hvc1": b"hvcC", b"hev1": b"hvcC"}
+_HEVC_SPS = 33  # NAL unit type
 _CONTAINERS = (b"moov", b"trak", b"mdia", b"minf", b"stbl")
 _FLV_TAG_HEADER_SIZE = 11
 _FLV_VIDEO = 9
 _FLV_AVC = 7
-# Bytes of an FLV video tag's body before the H.264 payload.
-_FLV_AVC_PREFIX = 5
+FLV_HEVC = 12  # TikTok's H.265; FFmpeg reads this codec id since 8.0
+# Bytes of an FLV video tag's body before the H.264 or H.265 payload.
+_FLV_PREFIX = 5
 # Profiles whose SPS carries chroma format, bit depths and scaling matrices.
 _HIGH_PROFILES = {44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244}
 _BOX_HEADER = 8
@@ -44,7 +48,7 @@ _MAX_FIXED_POINT = 0xFFFFFFFF
 
 
 def fix_mp4_dimensions(path):
-    """Rewrites the size of every H.264 sample entry that disagrees with its SPS."""
+    """Rewrites the size of every video sample entry that disagrees with its SPS."""
     # Also scales the track's display size with its last entry. Returns the number
     # of entries changed.
     moov_offset, moov = _read_moov(path)
@@ -56,11 +60,14 @@ def fix_mp4_dimensions(path):
         last_change = None  # (old size, new size) of the track's last entry
         for entry_type, start, end in _sample_entries(moov, track_start, track_end):
             last_change = None
-            if entry_type not in _AVC_ENTRIES or end - start < _ENTRY_CHILDREN_OFFSET:
+            if end - start < _ENTRY_CHILDREN_OFFSET:
+                continue
+            config_type = _CONFIG_BOXES.get(entry_type)
+            if config_type is None:
                 continue
             field = start + _ENTRY_SIZE_OFFSET
             old = struct.unpack(">HH", moov[field : field + 4])
-            new = _avc_entry_size(moov, start, end)
+            new = _entry_size(moov, start, end, config_type)
             if new and new != old:
                 writes.append((field, struct.pack(">HH", *new)))
                 entries_fixed += 1
@@ -78,56 +85,54 @@ def fix_mp4_dimensions(path):
 
 
 class FlvVideoConfigs:
-    """Which H.264 configuration each video frame of an FLV stream uses."""
+    """Which H.264 or H.265 configuration each video frame of an FLV stream uses."""
 
     def __init__(self):
         """Starts with no frames and no configurations."""
-        self.records = []  # distinct avcC records, in order of first appearance
+        self.records = []  # distinct avcC or hvcC records, by first appearance
+        self.codecs = []  # FLV codec id of each record
         self.sizes = array("I")  # payload size of each frame
         self.changes = []  # (frame number, record number) where a record starts
 
     def add(self, head, body):
         """Takes a tag's header and its body, which only a setup tag needs whole."""
-        if head[0] & 0x1F != _FLV_VIDEO or len(body) < _FLV_AVC_PREFIX:
+        if head[0] & 0x1F != _FLV_VIDEO or len(body) < _FLV_PREFIX:
             return
-        if body[0] & 0x0F != _FLV_AVC:
+        codec = body[0] & 0x0F
+        if body[0] & 0x80 or codec not in (_FLV_AVC, FLV_HEVC):
             return
         if body[1] == 0:
-            record = bytes(body[_FLV_AVC_PREFIX:])
+            record = bytes(body[_FLV_PREFIX:])
             if record not in self.records:
                 self.records.append(record)
+                self.codecs.append(codec)
             number = self.records.index(record)
             if self.changes and self.changes[-1][0] == len(self.sizes):
                 self.changes.pop()
             if not self.changes or self.changes[-1][1] != number:
                 self.changes.append((len(self.sizes), number))
         elif body[1] == 1:
-            size = int.from_bytes(head[1:4], "big") - _FLV_AVC_PREFIX
+            size = int.from_bytes(head[1:4], "big") - _FLV_PREFIX
             if size:
                 self.sizes.append(size)
 
     def with_parameter_sets(self, tag):
-        """A keyframe's tag with the current SPS and PPS before its NAL units."""
+        """A keyframe's tag with its parameter sets before its NAL units."""
         # Any other tag is returned as it is.
-        if not (
-            self.changes
-            and tag[0] & 0x1F == _FLV_VIDEO
-            and tag[_FLV_TAG_HEADER_SIZE : _FLV_TAG_HEADER_SIZE + 2] == b"\x17\x01"
+        if not self.changes or tag[0] & 0x1F != _FLV_VIDEO:
+            return tag
+        number = self.changes[-1][1]
+        codec = self.codecs[number]
+        if tag[_FLV_TAG_HEADER_SIZE : _FLV_TAG_HEADER_SIZE + 2] != bytes(
+            [0x10 | codec, 1]
         ):
             return tag
-        payload = _FLV_TAG_HEADER_SIZE + _FLV_AVC_PREFIX
-        body = (
+        payload = _FLV_TAG_HEADER_SIZE + _FLV_PREFIX
+        return _with_body(
+            tag,
             tag[_FLV_TAG_HEADER_SIZE:payload]
-            + _parameter_sets(self.records[self.changes[-1][1]])
-            + tag[payload:-4]
-        )
-        size = len(body)
-        return (
-            tag[:1]
-            + size.to_bytes(3, "big")
-            + tag[4:_FLV_TAG_HEADER_SIZE]
-            + body
-            + (_FLV_TAG_HEADER_SIZE + size).to_bytes(4, "big")
+            + _parameter_sets(self.records[number], codec)
+            + tag[payload:-4],
         )
 
     def of_samples(self, sizes):
@@ -147,16 +152,60 @@ class FlvVideoConfigs:
         return records if len(records) == count else None
 
 
-def _parameter_sets(record):
-    """The SPS and PPS of an avcC record as NAL units behind their length."""
+def _with_body(tag, body):
+    """An FLV tag with another body."""
+    size = len(body)
+    return (
+        tag[:1]
+        + size.to_bytes(3, "big")
+        + tag[4:_FLV_TAG_HEADER_SIZE]
+        + body
+        + (_FLV_TAG_HEADER_SIZE + size).to_bytes(4, "big")
+    )
+
+
+def enhanced_hevc_tag(tag):
+    """An H.265 tag of codec id 12 as the enhanced FLV that FFmpeg reads since 6.1."""
+    # Any other tag is returned as it is.
+    if tag[0] & 0x1F != _FLV_VIDEO or len(tag) < _FLV_TAG_HEADER_SIZE + _FLV_PREFIX + 4:
+        return tag
+    if tag[_FLV_TAG_HEADER_SIZE] & 0x8F != FLV_HEVC:
+        return tag
+    body = tag[_FLV_TAG_HEADER_SIZE:-4]
+    packet_type = body[1]
+    # Only a frame keeps its composition time.
+    payload = body[2 if packet_type == 1 else _FLV_PREFIX :]
+    return _with_body(
+        tag, bytes([0x80 | body[0] & 0x70 | packet_type]) + b"hvc1" + payload
+    )
+
+
+def _same_config(record, other, codec):
+    """Whether two records describe the same video."""
+    # FFmpeg 7.1 rewrites the array flags of an hvcC record.
+    sets = _parameter_sets(record, codec)
+    return record == other or bool(sets) and sets == _parameter_sets(other, codec)
+
+
+def _parameter_sets(record, codec):
+    """The parameter sets of an avcC or hvcC record as NAL units behind their length."""
     # Empty when the record cannot be read.
     try:
-        length_size = (record[4] & 3) + 1
+        if codec == FLV_HEVC:
+            length_size = (record[21] & 3) + 1
+            pos = 23
+            # A NAL type, then a 16-bit count.
+            groups = [(1, ">H", 0xFFFF)] * record[22]
+        else:
+            length_size = (record[4] & 3) + 1
+            pos = 5
+            # The SPS count, then the PPS count.
+            groups = [(0, ">B", 0x1F), (0, ">B", 0xFF)]
         units = []
-        pos = 5
-        for mask in (0x1F, 0xFF):  # the SPS count, then the PPS count
-            count = record[pos] & mask
-            pos += 1
+        for skip, count_format, mask in groups:
+            (count,) = struct.unpack_from(count_format, record, pos + skip)
+            count &= mask
+            pos += skip + struct.calcsize(count_format)
             for _ in range(count):
                 size = struct.unpack(">H", record[pos : pos + 2])[0]
                 unit = record[pos + 2 : pos + 2 + size]
@@ -204,7 +253,7 @@ def _entry_edits(moov, configs):
         (track, entries)
         for track in _tracks(moov)
         if (entries := list(_sample_entries(moov, *track)))
-        and entries[0][0] in _AVC_ENTRIES
+        and entries[0][0] in _CONFIG_BOXES
     ]
     if len(tracks) != 1:
         return None
@@ -223,11 +272,17 @@ def _entry_edits(moov, configs):
         return {}
     kind, entry, entry_end = entries[0]
     children = entry + _ENTRY_CHILDREN_OFFSET
-    avcc = next(_children(moov, children, entry_end, (b"avcC",)), None)
+    config_type = _CONFIG_BOXES[kind]
+    config = next(_children(moov, children, entry_end, (config_type,)), None)
     if (
-        avcc is None
-        or not _has_plain_header(moov, *avcc)
-        or moov[avcc[0] : avcc[1]] != configs.records[used[0]]
+        config is None
+        or not _has_plain_header(moov, *config)
+        or len({configs.codecs[number] for number in used}) > 1
+        or not _same_config(
+            moov[config[0] : config[1]],
+            configs.records[used[0]],
+            configs.codecs[used[0]],
+        )
     ):
         return None
 
@@ -239,7 +294,7 @@ def _entry_edits(moov, configs):
                 moov,
                 children,
                 entry_end,
-                {avcc[0] - _BOX_HEADER: _box(b"avcC", configs.records[number])},
+                {config[0] - _BOX_HEADER: _box(config_type, configs.records[number])},
             ),
         )
         for number in used
@@ -458,27 +513,55 @@ def _sample_entries(moov, start, end):
         yield from _boxes(moov, stsd_start + 8, stsd_end)
 
 
-def _avc_entry_size(moov, start, end):
-    """The picture size given by the first SPS of a sample entry's avcC, or None."""
+def _entry_size(moov, start, end, config_type):
+    """The picture size given by the first SPS of a sample entry, or None."""
     for content, box_end in _children(
-        moov, start + _ENTRY_CHILDREN_OFFSET, end, (b"avcC",)
+        moov, start + _ENTRY_CHILDREN_OFFSET, end, (config_type,)
     ):
         record = moov[content:box_end]
-        # avcC: version, profile, compatibility, level, NAL length size, SPS count.
-        if len(record) < 8 or record[5] & 0x1F == 0:
-            return None
-        sps_length = struct.unpack(">H", record[6:8])[0]
-        sps = record[8 : 8 + sps_length]
-        if len(sps) < sps_length:
-            return None
         try:
-            width, height = sps_picture_size(sps)
-        except IndexError:
+            if config_type == b"hvcC":
+                width, height = hevc_sps_picture_size(_hevc_sps(record))
+            else:
+                width, height = sps_picture_size(_avc_sps(record))
+        except (IndexError, struct.error):
             return None
         if 0 < width <= _MAX_DIMENSION and 0 < height <= _MAX_DIMENSION:
             return width, height
         return None
     return None
+
+
+def _avc_sps(record):
+    """The first SPS of an avcC record. Raises IndexError when there is none."""
+    # avcC: version, profile, compatibility, level, NAL length size, SPS count.
+    if record[5] & 0x1F == 0:
+        raise IndexError
+    return _sized_unit(record, 6)
+
+
+def _hevc_sps(record):
+    """The first SPS of an hvcC record. Raises IndexError when there is none."""
+    # hvcC: 22 bytes, the array count, then arrays of one NAL type each.
+    pos = 23
+    for _ in range(record[22]):
+        kind, count = struct.unpack_from(">BH", record, pos)
+        pos += 3
+        for _ in range(count):
+            unit = _sized_unit(record, pos)
+            if kind & 0x3F == _HEVC_SPS:
+                return unit
+            pos += 2 + len(unit)
+    raise IndexError
+
+
+def _sized_unit(record, pos):
+    """The NAL unit behind a 16-bit length. Raises IndexError when it is cut off."""
+    (size,) = struct.unpack_from(">H", record, pos)
+    unit = record[pos + 2 : pos + 2 + size]
+    if len(unit) < size:
+        raise IndexError
+    return unit
 
 
 class _BitReader:
@@ -566,6 +649,30 @@ def sps_picture_size(sps):
             crop_y = (2 if chroma_format == 1 else 1) * (2 - frame_mbs_only)
         width -= crop_x * (left + right)
         height -= crop_y * (top + bottom)
+    return width, height
+
+
+def hevc_sps_picture_size(sps):
+    """The cropped (width, height) of an H.265 SPS NAL unit, header bytes included."""
+    reader = _BitReader(_unescape(sps[2:]))
+    reader.bits(4)  # sps_video_parameter_set_id
+    sub_layers = reader.bits(3)  # sps_max_sub_layers_minus1
+    reader.bits(1)  # sps_temporal_id_nesting_flag
+    reader.bits(96)  # general profile, tier and level
+    if sub_layers:
+        present = [(reader.bits(1), reader.bits(1)) for _ in range(sub_layers)]
+        reader.bits(2 * (8 - sub_layers))  # reserved_zero_2bits
+        for profile, level in present:
+            reader.bits(88 * profile + 8 * level)
+    reader.ue()  # sps_seq_parameter_set_id
+    chroma_format = reader.ue()
+    if chroma_format == 3:
+        reader.bits(1)  # separate_colour_plane_flag
+    width, height = reader.ue(), reader.ue()
+    if reader.bits(1):  # conformance_window_flag
+        left, right, top, bottom = (reader.ue() for _ in range(4))
+        width -= (2 if chroma_format in (1, 2) else 1) * (left + right)
+        height -= (2 if chroma_format == 1 else 1) * (top + bottom)
     return width, height
 
 
