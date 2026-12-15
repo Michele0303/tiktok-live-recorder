@@ -1,8 +1,9 @@
-"""Gives each H.264 codec configuration of an MP4 its sample entry and picture size."""
+"""Gives each video configuration of an MP4 its sample entry and picture size."""
 
 # A live stream can change resolution mid-stream, which gives its MP4 one sample
 # entry per codec configuration. FFmpeg labels every entry with a single size, and
-# Apple's decoder stops at an entry whose label disagrees with its SPS. FFmpeg's
+# Apple's decoder stops at an H.264 entry whose label disagrees with its SPS, and
+# crops or pads the picture of an H.265 one. FFmpeg's
 # demuxer derives the aspect ratio from the track's display size and its last
 # entry's size, so the display size is scaled along with that entry. Apple players
 # then report that size as the track's natural size, and still play every frame in
@@ -22,8 +23,9 @@ import os
 import struct
 from array import array
 
-_AVC_ENTRIES = (b"avc1", b"avc3")
-_HEVC_ENTRIES = (b"hvc1", b"hev1")
+# The box that holds the codec configuration of each kind of sample entry.
+_CONFIG_BOXES = {b"avc1": b"avcC", b"avc3": b"avcC", b"hvc1": b"hvcC", b"hev1": b"hvcC"}
+_HEVC_SPS = 33  # NAL unit type
 _CONTAINERS = (b"moov", b"trak", b"mdia", b"minf", b"stbl")
 _FLV_TAG_HEADER_SIZE = 11
 _FLV_VIDEO = 9
@@ -46,7 +48,7 @@ _MAX_FIXED_POINT = 0xFFFFFFFF
 
 
 def fix_mp4_dimensions(path):
-    """Rewrites the size of every H.264 sample entry that disagrees with its SPS."""
+    """Rewrites the size of every video sample entry that disagrees with its SPS."""
     # Also scales the track's display size with its last entry. Returns the number
     # of entries changed.
     moov_offset, moov = _read_moov(path)
@@ -58,11 +60,14 @@ def fix_mp4_dimensions(path):
         last_change = None  # (old size, new size) of the track's last entry
         for entry_type, start, end in _sample_entries(moov, track_start, track_end):
             last_change = None
-            if entry_type not in _AVC_ENTRIES or end - start < _ENTRY_CHILDREN_OFFSET:
+            if end - start < _ENTRY_CHILDREN_OFFSET:
+                continue
+            config_type = _CONFIG_BOXES.get(entry_type)
+            if config_type is None:
                 continue
             field = start + _ENTRY_SIZE_OFFSET
             old = struct.unpack(">HH", moov[field : field + 4])
-            new = _avc_entry_size(moov, start, end)
+            new = _entry_size(moov, start, end, config_type)
             if new and new != old:
                 writes.append((field, struct.pack(">HH", *new)))
                 entries_fixed += 1
@@ -248,7 +253,7 @@ def _entry_edits(moov, configs):
         (track, entries)
         for track in _tracks(moov)
         if (entries := list(_sample_entries(moov, *track)))
-        and entries[0][0] in _AVC_ENTRIES + _HEVC_ENTRIES
+        and entries[0][0] in _CONFIG_BOXES
     ]
     if len(tracks) != 1:
         return None
@@ -267,7 +272,7 @@ def _entry_edits(moov, configs):
         return {}
     kind, entry, entry_end = entries[0]
     children = entry + _ENTRY_CHILDREN_OFFSET
-    config_type = b"hvcC" if kind in _HEVC_ENTRIES else b"avcC"
+    config_type = _CONFIG_BOXES[kind]
     config = next(_children(moov, children, entry_end, (config_type,)), None)
     if (
         config is None
@@ -508,27 +513,55 @@ def _sample_entries(moov, start, end):
         yield from _boxes(moov, stsd_start + 8, stsd_end)
 
 
-def _avc_entry_size(moov, start, end):
-    """The picture size given by the first SPS of a sample entry's avcC, or None."""
+def _entry_size(moov, start, end, config_type):
+    """The picture size given by the first SPS of a sample entry, or None."""
     for content, box_end in _children(
-        moov, start + _ENTRY_CHILDREN_OFFSET, end, (b"avcC",)
+        moov, start + _ENTRY_CHILDREN_OFFSET, end, (config_type,)
     ):
         record = moov[content:box_end]
-        # avcC: version, profile, compatibility, level, NAL length size, SPS count.
-        if len(record) < 8 or record[5] & 0x1F == 0:
-            return None
-        sps_length = struct.unpack(">H", record[6:8])[0]
-        sps = record[8 : 8 + sps_length]
-        if len(sps) < sps_length:
-            return None
         try:
-            width, height = sps_picture_size(sps)
-        except IndexError:
+            if config_type == b"hvcC":
+                width, height = hevc_sps_picture_size(_hevc_sps(record))
+            else:
+                width, height = sps_picture_size(_avc_sps(record))
+        except (IndexError, struct.error):
             return None
         if 0 < width <= _MAX_DIMENSION and 0 < height <= _MAX_DIMENSION:
             return width, height
         return None
     return None
+
+
+def _avc_sps(record):
+    """The first SPS of an avcC record. Raises IndexError when there is none."""
+    # avcC: version, profile, compatibility, level, NAL length size, SPS count.
+    if record[5] & 0x1F == 0:
+        raise IndexError
+    return _sized_unit(record, 6)
+
+
+def _hevc_sps(record):
+    """The first SPS of an hvcC record. Raises IndexError when there is none."""
+    # hvcC: 22 bytes, the array count, then arrays of one NAL type each.
+    pos = 23
+    for _ in range(record[22]):
+        kind, count = struct.unpack_from(">BH", record, pos)
+        pos += 3
+        for _ in range(count):
+            unit = _sized_unit(record, pos)
+            if kind & 0x3F == _HEVC_SPS:
+                return unit
+            pos += 2 + len(unit)
+    raise IndexError
+
+
+def _sized_unit(record, pos):
+    """The NAL unit behind a 16-bit length. Raises IndexError when it is cut off."""
+    (size,) = struct.unpack_from(">H", record, pos)
+    unit = record[pos + 2 : pos + 2 + size]
+    if len(unit) < size:
+        raise IndexError
+    return unit
 
 
 class _BitReader:
@@ -616,6 +649,30 @@ def sps_picture_size(sps):
             crop_y = (2 if chroma_format == 1 else 1) * (2 - frame_mbs_only)
         width -= crop_x * (left + right)
         height -= crop_y * (top + bottom)
+    return width, height
+
+
+def hevc_sps_picture_size(sps):
+    """The cropped (width, height) of an H.265 SPS NAL unit, header bytes included."""
+    reader = _BitReader(_unescape(sps[2:]))
+    reader.bits(4)  # sps_video_parameter_set_id
+    sub_layers = reader.bits(3)  # sps_max_sub_layers_minus1
+    reader.bits(1)  # sps_temporal_id_nesting_flag
+    reader.bits(96)  # general profile, tier and level
+    if sub_layers:
+        present = [(reader.bits(1), reader.bits(1)) for _ in range(sub_layers)]
+        reader.bits(2 * (8 - sub_layers))  # reserved_zero_2bits
+        for profile, level in present:
+            reader.bits(88 * profile + 8 * level)
+    reader.ue()  # sps_seq_parameter_set_id
+    chroma_format = reader.ue()
+    if chroma_format == 3:
+        reader.bits(1)  # separate_colour_plane_flag
+    width, height = reader.ue(), reader.ue()
+    if reader.bits(1):  # conformance_window_flag
+        left, right, top, bottom = (reader.ue() for _ in range(4))
+        width -= (2 if chroma_format in (1, 2) else 1) * (left + right)
+        height -= (2 if chroma_format == 1 else 1) * (top + bottom)
     return width, height
 
 

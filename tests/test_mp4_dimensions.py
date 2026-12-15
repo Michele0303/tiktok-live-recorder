@@ -15,6 +15,7 @@ from utils.mp4_dimensions import (  # noqa: E402
     add_sample_entries,
     enhanced_hevc_tag,
     fix_mp4_dimensions,
+    hevc_sps_picture_size,
     sps_picture_size,
 )
 from utils.video_management import VideoManagement, _PipeWriter  # noqa: E402
@@ -567,6 +568,63 @@ def hvcc_record(*units):
     return b"\x01" + bytes(20) + b"\x03" + bytes([len(units)]) + arrays
 
 
+@pytest.mark.parametrize(
+    ("sps", "size"),
+    [
+        # From libx265; 544x988 is cropped from a coded height of 992.
+        (
+            "42010101600000030090000003000003005da005a20050165959a4932bc05a02"
+            "0000030002000003003210",
+            (720, 1280),
+        ),
+        (
+            "42010101600000030090000003000003005aa0044200f87de5959a4932bc05a0"
+            "2000000300200000030321",
+            (544, 988),
+        ),
+        # 4:2:2, whose height is cropped in single rows.
+        (
+            "4201010408000003009d0800000300003fb005020169365959a4932bc05a0200"
+            "00030002000003003210",
+            (640, 360),
+        ),
+        # 4:4:4.
+        (
+            "4201010408000003009e0800000300001e90069024e79f2cacd24995e02d0100"
+            "00030001000003001908",
+            (98, 66),
+        ),
+        # Three temporal sub-layers.
+        (
+            "42010401600000030090000003000003003f0000a005020169659594aca56592"
+            "4caf016808000003000800000300c840",
+            (640, 360),
+        ),
+    ],
+)
+def test_hevc_sps_picture_size(sps, size):
+    assert hevc_sps_picture_size(bytes.fromhex(sps)) == size
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b"",
+        hvcc_record((32, b"vps")),  # no SPS
+        hvcc_record((33, b"\x42\x01\x01")),  # an SPS too short to read
+        hvcc_record((32, b"vps"), (33, b"sps!"))[:-2],  # cut off
+    ],
+)
+def test_hevc_entry_with_an_unreadable_config_is_left_as_it_is(tmp_path, record):
+    path = tmp_path / "a.mp4"
+    visual = bytes(24) + struct.pack(">HH", 640, 360) + bytes(50)
+    content = mp4(track(box(b"hvc1", visual, box(b"hvcC", record))))
+    path.write_bytes(content)
+
+    assert fix_mp4_dimensions(path) == 0
+    assert path.read_bytes() == content
+
+
 def test_hevc_keyframes_get_the_parameter_sets_of_their_config():
     configs = FlvVideoConfigs()
     record = hvcc_record((32, b"vps"), (33, b"sps!"), (34, b"pp"))
@@ -929,3 +987,6 @@ def test_converts_the_hevc_tiktok_sends(tmp_path, sizes):
         text=True,
     )
     assert probe.stdout.strip() == f"hvc1,{50 * len(sizes)}"
+    assert entry_sizes(output) == [
+        tuple(map(int, size.split("x"))) for size in dict.fromkeys(sizes)
+    ]
