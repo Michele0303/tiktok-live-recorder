@@ -119,12 +119,12 @@ class Info(Enum):
         return iter(self.value)
 
     NEW_FEATURES = [
-        "Joined recordings made over several connections: the MP4 no longer repeats the seconds around a reconnect.",
-        "Kept MP4 recordings playable after a resolution or orientation change in the live.",
-        "Joined a stream that TikTok starts again inside one connection, which left a glitch in the MP4.",
+        "Converted H.265 recordings to MP4 with FFmpeg 6.1 and 7.1, the version in the Docker image; before, they stayed FLV.",
+        "Kept H.265 recordings playable on Apple devices and after a resolution change in the live.",
+        "Kept the FLV when a live switches from H.264 to H.265, because the MP4 holds only the first part.",
     ]
 
-    VERSION = "7.8.5"
+    VERSION = "7.8.6"
     BANNER = rf"""
 
   _____ _ _   _____    _     _    _           ___                   _         
