@@ -11,8 +11,10 @@ import ffmpeg
 from utils.flv_stitcher import plan_flv_stitch, write_flv_stitch
 from utils.logger_manager import logger
 from utils.mp4_dimensions import (
+    FLV_HEVC,
     FlvVideoConfigs,
     add_sample_entries,
+    enhanced_hevc_tag,
     fix_mp4_dimensions,
 )
 
@@ -46,7 +48,7 @@ class _PipeWriter:
         tag = memoryview(data)
         self._configs.add(tag[:11], tag[11:-4])
         try:
-            self._pipe.write(data)
+            self._pipe.write(enhanced_hevc_tag(data))
         except OSError as e:
             raise _PipeClosed from e
 
@@ -213,7 +215,11 @@ class VideoManagement:
             # Players that read only the first sample entry of an MP4 take a
             # later configuration from the frames.
             in_band = bool(stitch) and not bitrate and stitch.video_setups > 1
-            if stitch and (stitch.parts > 1 or in_band):
+            has_hevc = bool(stitch) and FLV_HEVC in stitch.video_codecs
+            if has_hevc and not bitrate and len(stitch.video_codecs) == 1:
+                # Apple players open H.265 only under this tag.
+                output_args["tag:v"] = "hvc1"
+            if stitch and (stitch.parts > 1 or in_band or has_hevc):
                 stderr = VideoManagement._convert_stitched(
                     file, stitch, output_file, output_args, cmd, configs, in_band
                 )
@@ -300,7 +306,7 @@ class VideoManagement:
     ):
         """Pipes the stitched recording into FFmpeg. Returns FFmpeg's stderr."""
         # `configs` collects the video configurations of the frames it pipes. With
-        # `in_band`, each keyframe gets the SPS and PPS of its configuration.
+        # `in_band`, each keyframe gets the parameter sets of its configuration.
         process = (
             ffmpeg.input("pipe:", format="flv")
             .output(output_file, **output_args)
