@@ -140,10 +140,6 @@ Only TikTok's API checks go through the proxy. The video downloads over your
 direct connection, so a proxy uses very little traffic. Residential and ISP
 IPs get blocked less often than datacenter ones.
 
-> **Sponsored** · Need a proxy? [Proxy-Seller](https://proxy-seller.com/?partner=OK4SIKMUFTY215)
-> sells residential, ISP, IPv4/IPv6 and mobile proxies. Use code **`TIKTOKREC`**
-> at checkout for **15% off** any order.
-
 - **`manual`** *(default)*: Records immediately if the user is currently live.
 - **`automatic`**: Polls at regular intervals and records whenever the user goes live.
 - **`followers`**: Automatically records live streams from all followed users.
