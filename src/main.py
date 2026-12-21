@@ -38,7 +38,7 @@ def _build_config(args, mode, cookies, user=None, discord_webhook=None):
     )
 
 
-def run_recordings(args, mode, cookies, discord_webhook=None):
+def run_recordings(args, mode, cookies, discord_webhook):
     if isinstance(args.user, list):
         processes = []
 
