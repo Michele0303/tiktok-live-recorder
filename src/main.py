@@ -2,6 +2,8 @@ import sys
 import os
 import multiprocessing
 
+from utils.discord_notifications import setup_discord_notifications
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -16,7 +18,7 @@ def record_user(config):
         proxy_hint(config.proxy, e)
 
 
-def _build_config(args, mode, cookies, user=None):
+def _build_config(args, mode, cookies, user=None, discord_webhook=None):
     from utils.recorder_config import RecorderConfig
 
     return RecorderConfig(
@@ -32,17 +34,24 @@ def _build_config(args, mode, cookies, user=None):
         use_telegram=args.telegram,
         bitrate=args.bitrate,
         ffmpeg_path=args.ffmpeg_path,
+        discord_webhook=discord_webhook,
     )
 
 
-def run_recordings(args, mode, cookies):
+def run_recordings(args, mode, cookies, discord_webhook=None):
     if isinstance(args.user, list):
         processes = []
+
         for user in args.user:
-            config = _build_config(args, mode, cookies, user=user)
+            config = _build_config(
+                args, mode, cookies,
+                user=user,
+                discord_webhook=discord_webhook
+            )
             p = multiprocessing.Process(target=record_user, args=(config,))
             p.start()
             processes.append(p)
+
         try:
             for p in processes:
                 p.join()
@@ -57,7 +66,11 @@ def run_recordings(args, mode, cookies):
                     if p.is_alive():
                         p.terminate()
     else:
-        config = _build_config(args, mode, cookies, user=args.user)
+        config = _build_config(
+            args, mode, cookies,
+            user=args.user,
+            discord_webhook=discord_webhook
+        )
         record_user(config)
 
 
@@ -72,6 +85,9 @@ def main():
     try:
         # validate and parse command line arguments
         args, mode = validate_and_parse_args()
+
+        # configure Discord notifications
+        discord_webhook = setup_discord_notifications()
 
         # check ffmpeg binary (supports custom path via -ffmpeg-path)
         check_ffmpeg(args.ffmpeg_path or "ffmpeg")
