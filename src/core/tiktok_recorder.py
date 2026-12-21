@@ -4,6 +4,7 @@ import time
 from http.client import HTTPException
 from pathlib import Path
 from threading import Event, Thread
+from utils.discord_notifications import send_discord_notification
 
 from requests import RequestException
 
@@ -96,6 +97,7 @@ class TikTokRecorder:
         self.bitrate = config.bitrate
         self.ffmpeg_path = config.ffmpeg_path
         self.use_telegram = config.use_telegram
+        self.discord_webhook = config.discord_webhook
         self._proxy = config.proxy
         self._cookies = config.cookies
         # Set on Ctrl+C in followers mode to stop the recording threads.
@@ -310,6 +312,7 @@ class TikTokRecorder:
         min_stream_bytes = 4096
         recording_timestamp = time.strftime("%Y.%m.%d_%H-%M-%S", time.localtime())
         output = None
+        discord_notified = False
 
         for index, live_url in enumerate(live_urls, start=1):
             protocol = "hls" if self.tiktok.is_hls_url(live_url) else "flv"
@@ -400,6 +403,20 @@ class TikTokRecorder:
                             for chunk in stream:
                                 buffer.extend(chunk)
                                 bytes_written += len(chunk)
+                                if chunk and not discord_notified and self.discord_webhook:
+                                    try:
+                                        send_discord_notification(
+                                            self.discord_webhook,
+                                            user,
+                                            room_id,
+                                        )
+                                        discord_notified = True
+                                        logger.info("Discord notification sent successfully.")
+
+                                    except RequestException as ex:
+                                        logger.warning(f"Discord notification failed: {ex}")
+                                        discord_notified = True
+
                                 if len(buffer) >= buffer_size:
                                     out_file.write(buffer)
                                     buffer.clear()
