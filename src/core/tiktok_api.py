@@ -20,6 +20,25 @@ class TikTokAPI:
     TIKREC_MAX_ATTEMPTS = 3
     TIKREC_BACKOFF_SECONDS = 1
 
+    # "aid" query parameter: identifies the TikTok web app as the caller.
+    WEB_APP_ID = "1988"
+    # "sourceType" query parameter: the room API answers "params_error" without it,
+    # but accepted any value when tested ("1", "abc"). What 54 stands for is not
+    # documented; it is kept because TikRec's signed URLs send it.
+    ROOM_API_SOURCE_TYPE = "54"
+
+    # "statusCode" values that mean the username does not exist.
+    ROOM_API_USER_NOT_FOUND = 19881007
+    PROFILE_USER_NOT_FOUND = 10221
+
+    # Where the profile page embeds the user's data as JSON.
+    PROFILE_DATA_PATTERN = re.compile(
+        r'<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+        re.DOTALL,
+    )
+    PROFILE_DATA_ROOT_KEY = "__DEFAULT_SCOPE__"
+    PROFILE_DATA_USER_KEY = "webapp.user-detail"
+
     def __init__(self, proxy, cookies):
         self.BASE_URL = "https://www.tiktok.com"
         self.WEBCAST_URL = "https://webcast.tiktok.com"
@@ -53,7 +72,7 @@ class TikTokAPI:
 
         alive_data = self.http_client.get(
             f"{self.WEBCAST_URL}/webcast/room/check_alive/"
-            f"?aid=1988&region=CH&room_ids={room_id}&user_is_login=true"
+            f"?aid={self.WEB_APP_ID}&region=CH&room_ids={room_id}&user_is_login=true"
         ).json()
 
         data_list = alive_data.get("data")
@@ -66,7 +85,7 @@ class TikTokAPI:
             return False
 
         room_info = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid={self.WEB_APP_ID}&room_id={room_id}"
         ).json()
 
         status_code = room_info.get("status_code", 0)
@@ -116,7 +135,7 @@ class TikTokAPI:
         Given a room_id, I get the username
         """
         data = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid={self.WEB_APP_ID}&room_id={room_id}"
         ).json()
 
         if "Follow the creator to watch their LIVE" in json.dumps(data):
@@ -193,18 +212,81 @@ class TikTokAPI:
             f"-room_id <ROOM_ID>. Last error: {last_error}"
         ) from last_error
 
+    @staticmethod
+    def _parse_room_id(user_data: dict) -> str | None:
+        """Return the room ID, or None when TikTok reports no room for the user."""
+        room_id = str(user_data.get("roomId") or "")
+        return room_id if room_id.isdigit() and room_id != "0" else None
+
+    def _get_room_id_from_api(self, url: str, params: dict | None = None) -> str | None:
+        """
+        Read the room ID from TikTok's room API.
+
+        Raises WAF_BLOCKED when TikTok does not really answer: a throttled IP gets
+        a 403 with an empty body, a challenged one gets an HTML page.
+        """
+        response = self.http_client.get(url, params=params)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+
+        if isinstance(data, dict):
+            user_data = (data.get("data") or {}).get("user")
+            if user_data:
+                return self._parse_room_id(user_data)
+            if data.get("statusCode") == self.ROOM_API_USER_NOT_FOUND:
+                return None
+
+        raise UserLiveError(TikTokError.WAF_BLOCKED)
+
+    def _get_room_id_from_profile(self, user: str) -> str | None:
+        """
+        Read the room ID from the profile page, which is empty unless the user is
+        live. Raises WAF_BLOCKED when the page comes back without its data.
+        """
+        response = self.http_client.get(f"{self.BASE_URL}/@{user}")
+        match = self.PROFILE_DATA_PATTERN.search(response.text)
+        try:
+            page_data = json.loads(match.group(1))[self.PROFILE_DATA_ROOT_KEY]
+            detail = page_data[self.PROFILE_DATA_USER_KEY]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            detail = {}
+
+        user_data = (detail.get("userInfo") or {}).get("user")
+        if user_data:
+            return self._parse_room_id(user_data)
+        if detail.get("statusCode") == self.PROFILE_USER_NOT_FOUND:
+            return None
+
+        raise UserLiveError(TikTokError.WAF_BLOCKED)
+
     def get_room_id_from_user(self, user: str) -> str | None:
-        """Given a username, get the room_id."""
-        signed_url = self._tikrec_get_room_id_signed_url(user)
+        """
+        Given a username, get the room_id.
 
-        response = self.http_client.get(signed_url)
-        content = response.text
+        TikTok throttles its room API per IP, signed or not, while the profile page
+        keeps working. A blocked lookup moves on to the next source; None means
+        TikTok answered and the user has no room.
+        """
+        try:
+            return self._get_room_id_from_api(
+                self.API_URL,
+                params={
+                    "aid": self.WEB_APP_ID,
+                    "sourceType": self.ROOM_API_SOURCE_TYPE,
+                    "uniqueId": user,
+                },
+            )
+        except UserLiveError:
+            logger.debug("TikTok room API blocked. Trying the profile page.")
 
-        if not content or "Please wait" in content:
-            raise UserLiveError(TikTokError.WAF_BLOCKED)
+        try:
+            return self._get_room_id_from_profile(user)
+        except UserLiveError:
+            logger.debug("TikTok profile page blocked. Trying TikRec.")
 
-        data = response.json()
-        return (data.get("data") or {}).get("user", {}).get("roomId")
+        return self._get_room_id_from_api(self._tikrec_get_room_id_signed_url(user))
 
     def get_followers_list(self, sec_uid) -> list:
         """
@@ -315,7 +397,7 @@ class TikTokAPI:
         falls back to scraping the live page directly.
         """
         data = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid={self.WEB_APP_ID}&room_id={room_id}"
         ).json()
 
         if "This account is private" in data:
