@@ -242,8 +242,10 @@ class TikTokAPI:
 
     def _get_room_id_from_profile(self, user: str) -> str | None:
         """
-        Read the room ID from the profile page, which is empty unless the user is
-        live. Raises WAF_BLOCKED when the page comes back without its data.
+        Read the room ID from the user's profile page.
+
+        The ID is empty unless the user is live. Raises WAF_BLOCKED when the page
+        comes back without its data.
         """
         response = self.http_client.get(f"{self.BASE_URL}/@{user}")
         match = self.PROFILE_DATA_PATTERN.search(response.text)
