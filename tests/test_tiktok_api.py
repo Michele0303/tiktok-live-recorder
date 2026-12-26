@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -51,6 +52,7 @@ def build_api(*responses):
 def build_room_id_api(*responses):
     api = build_api(*responses)
     api.BASE_URL = "https://www.tiktok.com"
+    api.API_URL = "https://www.tiktok.com/api-live/user/room/"
     api.TIKREC_API = "https://tikrec.com"
     return api
 
@@ -221,8 +223,90 @@ def test_tikrec_retries_with_exponential_backoff(monkeypatch):
     ]
 
 
+def blocked():
+    """What a throttled IP gets: 403 with an empty body."""
+    return FakeResponse(ValueError("no JSON"), status_code=403, text="")
+
+
+def challenge():
+    return FakeResponse(ValueError("no JSON"), text="<html>Please wait...</html>")
+
+
+def profile(detail):
+    data = json.dumps({"__DEFAULT_SCOPE__": {"webapp.user-detail": detail}})
+    return FakeResponse(
+        ValueError("no JSON"),
+        text='<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
+        f'type="application/json">{data}</script>',
+    )
+
+
+ROOM_API = "https://www.tiktok.com/api-live/user/room/"
+PROFILE = "https://www.tiktok.com/@creator"
+TIKREC = "https://tikrec.com/tiktok/room/api/sign"
+
+
+@pytest.mark.parametrize(
+    ("response", "room_id"),
+    [
+        ({"data": {"user": {"roomId": "123"}}, "statusCode": 0}, "123"),
+        ({"data": {"user": {"roomId": ""}}, "statusCode": 0}, None),
+        ({"data": None, "statusCode": 19881007}, None),
+    ],
+)
+def test_room_id_comes_from_the_room_api_first(response, room_id):
+    api = build_room_id_api(response)
+
+    assert api.get_room_id_from_user("creator") == room_id
+    assert api.http_client.urls == [ROOM_API]
+
+
+@pytest.mark.parametrize("failure", [blocked, challenge])
+@pytest.mark.parametrize(
+    ("detail", "room_id"),
+    [
+        ({"statusCode": 0, "userInfo": {"user": {"roomId": "123"}}}, "123"),
+        ({"statusCode": 0, "userInfo": {"user": {"roomId": ""}}}, None),
+        ({"statusCode": 10221}, None),
+    ],
+)
+def test_blocked_room_api_falls_back_to_profile(failure, detail, room_id):
+    api = build_room_id_api(failure(), profile(detail))
+
+    assert api.get_room_id_from_user("creator") == room_id
+    assert api.http_client.urls == [ROOM_API, PROFILE]
+
+
+def test_tikrec_is_the_last_resort():
+    api = build_room_id_api(
+        blocked(),
+        challenge(),
+        {"signed_path": "/signed-room"},
+        {"data": {"user": {"roomId": "123"}}, "statusCode": 0},
+    )
+
+    assert api.get_room_id_from_user("creator") == "123"
+    assert api.http_client.urls == [
+        ROOM_API,
+        PROFILE,
+        TIKREC,
+        "https://www.tiktok.com/signed-room",
+    ]
+
+
+def test_waf_error_when_every_lookup_is_blocked():
+    api = build_room_id_api(
+        blocked(), challenge(), {"signed_path": "/signed-room"}, blocked()
+    )
+
+    with pytest.raises(UserLiveError, match="blocked by TikTok WAF"):
+        api.get_room_id_from_user("creator")
+
+
 def test_tikrec_failure_suggests_manual_room_id(monkeypatch):
     api = build_room_id_api(
+        blocked(),
+        challenge(),
         FakeResponse({}, status_code=522),
         FakeResponse({}, status_code=522),
         FakeResponse({}, status_code=522),

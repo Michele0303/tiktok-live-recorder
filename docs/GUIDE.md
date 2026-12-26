@@ -24,7 +24,8 @@
 
 ![image](https://user-images.githubusercontent.com/31160531/202849647-922d75d6-570c-43fe-a4b3-fcb795d39f92.png)
 
-The recorder retries the TikRec lookup three times. If TikRec is unavailable,
+The recorder looks the room up on TikTok first and uses TikRec only as a last
+resort, retrying it three times. If every lookup fails,
 pass the value directly:
 
 ```bash
